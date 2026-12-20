@@ -20,6 +20,7 @@ import io.appform.dropwizard.actors.observers.TerminalRMQObserver;
 import io.appform.dropwizard.actors.retry.WaitMode;
 import io.appform.dropwizard.actors.retry.RetryStrategyFactory;
 import io.appform.dropwizard.actors.retry.async.AsyncRetryScheduler;
+import io.appform.dropwizard.actors.retry.async.RetrySchedulingException;
 import io.appform.dropwizard.actors.retry.async.RetryState;
 import io.appform.dropwizard.actors.retry.config.CountLimitedFixedWaitRetryConfig;
 import io.dropwizard.util.Duration;
@@ -282,7 +283,7 @@ class HandlerObserverRetryTest {
     }
 
     @Test
-    void schedulingFailurePropagatesInsteadOfSettlingDelivery() throws Exception {
+    void schedulingFailureRequeuesWithoutRepeatingTheObserverOrApplyingDropPolicy() throws Exception {
         var recorder = new RecordingObserver(new TerminalRMQObserver());
         var dropHandler = spy(new MessageDropHandler(new DropConfig()));
         var errorChecks = new AtomicInteger();
@@ -292,16 +293,14 @@ class HandlerObserverRetryTest {
             errorChecks.incrementAndGet();
             return true;
         }, dropHandler);
-        doThrow(new io.appform.dropwizard.actors.retry.async.RetrySchedulingException(
+        doThrow(new RetrySchedulingException(
                 "broker unreachable", new IOException("broker unreachable"))).when(scheduler)
                 .schedule(anyString(), any(byte[].class), any(), any(), anyLong());
 
-        org.junit.jupiter.api.Assertions.assertThrows(
-                io.appform.dropwizard.actors.retry.async.RetrySchedulingException.class,
-                () -> deliver(handler, false, Map.of(), DELIVERY_TAG));
+        deliver(handler, false, Map.of(), DELIVERY_TAG);
 
         verify(scheduler).schedule(anyString(), any(byte[].class), any(), any(), anyLong());
-        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        verify(channel).basicNack(DELIVERY_TAG, false, true);
         verify(channel, never()).abort();
         verify(channel, never()).basicAck(anyLong(), anyBoolean());
         verify(channel, never()).basicReject(anyLong(), anyBoolean());

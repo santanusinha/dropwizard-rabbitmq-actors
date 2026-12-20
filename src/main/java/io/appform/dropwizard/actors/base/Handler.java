@@ -15,8 +15,8 @@ import io.appform.dropwizard.actors.common.RabbitmqActorException;
 import io.appform.dropwizard.actors.exceptionhandler.handlers.ExceptionHandler;
 import io.appform.dropwizard.actors.observers.ConsumeObserverContext;
 import io.appform.dropwizard.actors.observers.RMQObserver;
+import io.appform.dropwizard.actors.retry.DeliveryAction;
 import io.appform.dropwizard.actors.retry.RetryStrategy;
-import io.appform.dropwizard.actors.retry.async.RetrySchedulingException;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.function.Function;
@@ -95,11 +95,11 @@ public class Handler<Message> extends DefaultConsumer {
         running = true;
         try {
             final long deliveryTag = envelope.getDeliveryTag();
-          if (processDelivery(envelope, properties, body)) {
-              getChannel().basicAck(deliveryTag, false);
-          } else {
-              getChannel().basicReject(deliveryTag, false);
-          }
+            switch (processDelivery(envelope, properties, body)) {
+                case ACK -> getChannel().basicAck(deliveryTag, false);
+                case REJECT -> getChannel().basicReject(deliveryTag, false);
+                case REQUEUE -> getChannel().basicNack(deliveryTag, false, true);
+            }
         } finally {
             synchronized (this) {
                 running = false;
@@ -108,32 +108,30 @@ public class Handler<Message> extends DefaultConsumer {
         }
     }
 
-    protected boolean processDelivery(final Envelope envelope,
-                                    final AMQP.BasicProperties properties,
-                                    final byte[] body) throws RetrySchedulingException {
+    protected DeliveryAction processDelivery(final Envelope envelope,
+                                             final AMQP.BasicProperties properties,
+                                             final byte[] body) {
         try {
             var message = mapper.readValue(body, clazz);
-            return retryStrategy.execute(
-                () -> handle(message, populateMessageMeta(envelope, properties), isExpired(properties)),
-                queueName, body, properties);
-        } catch (RetrySchedulingException failure) {
-            throw failure;
+            return retryStrategy.executeForDelivery(
+                    () -> handle(message, populateMessageMeta(envelope, properties), isExpired(properties)),
+                    queueName, body, properties);
         } catch (Throwable failure) {
             return handleProcessingFailure(failure);
         }
     }
 
-    private boolean handleProcessingFailure(final Throwable failure) {
+    private DeliveryAction handleProcessingFailure(final Throwable failure) {
         log.error("Error processing message...", failure);
         if (Boolean.TRUE.equals(errorCheckFunction.apply(failure))) {
             log.warn("Acknowledging message due to exception: ", failure);
-            return true;
+            return DeliveryAction.ACK;
         }
         if (exceptionHandler.handle()) {
             log.warn("Acknowledging message due to exception handling strategy: ", failure);
-            return true;
+            return DeliveryAction.ACK;
         }
-        return false;
+        return DeliveryAction.REJECT;
     }
 
     public synchronized void awaitCompletion() throws InterruptedException {

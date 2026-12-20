@@ -22,6 +22,7 @@ import io.appform.dropwizard.actors.junit.extension.RabbitMQExtension;
 import io.appform.dropwizard.actors.observers.TerminalRMQObserver;
 import io.appform.dropwizard.actors.retry.RetryStrategyFactory;
 import io.appform.dropwizard.actors.retry.WaitMode;
+import io.appform.dropwizard.actors.retry.async.TtlRequeueRetryScheduler;
 import io.appform.dropwizard.actors.retry.config.CountLimitedFixedWaitRetryConfig;
 import io.appform.dropwizard.actors.utils.RMQTestUtils;
 import io.dropwizard.testing.junit5.DropwizardAppExtension;
@@ -35,6 +36,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -152,6 +154,38 @@ class AsyncRetryConsumerLifecycleTest {
     private int messages(final String queue) throws Exception {
         try (Channel channel = admin.createChannel()) {
             return (int) channel.messageCount(queue);
+        }
+    }
+
+    @Test
+    void unroutableRetryRequeuesOriginalAndKeepsTheOnlyConsumerRunning() throws Exception {
+        record Delivery(String id, boolean redelivered) {}
+        final List<Delivery> deliveries = new CopyOnWriteArrayList<>();
+        final long waitMs = 500;
+        final var actor = startActor("lc-handoff-actor", 1, waitMs, (message, metadata) -> {
+            deliveries.add(new Delivery(message.id, metadata.isRedelivered()));
+            if (deliveries.size() == 1) {
+                throw new IllegalStateException("fail first delivery");
+            }
+            return true;
+        });
+        try {
+            final var consumer = actor.getConsumeActor();
+            try (Channel channel = admin.createChannel()) {
+                final String prefix = TtlRequeueRetryScheduler.getQueuePrefix(EXCHANGE, "classic");
+                channel.queueDelete(NamingUtils.prefixWithNamespace(prefix + "_" + waitMs));
+            }
+            actor.publish(new TestMessage("m1"));
+            await().atMost(10, TimeUnit.SECONDS).until(() -> deliveries.size() >= 2);
+            actor.publish(new TestMessage("m2"));
+            await().atMost(10, TimeUnit.SECONDS).until(() -> deliveries.size() >= 3);
+
+            assertEquals(List.of(new Delivery("m1", false), new Delivery("m1", true),
+                    new Delivery("m2", false)), deliveries);
+            assertEquals(1, consumers(consumer.getQueueName()));
+            assertEquals(0, messages(NamingUtils.getSideline(consumer.getQueueName())));
+        } finally {
+            actor.stop();
         }
     }
 

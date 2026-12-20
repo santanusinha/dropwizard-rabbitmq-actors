@@ -2,6 +2,7 @@ package io.appform.dropwizard.actors.retry.async;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -17,6 +18,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.github.rholder.retry.Attempt;
 import com.github.rholder.retry.RetryException;
 import com.rabbitmq.client.AMQP;
@@ -32,13 +34,15 @@ import io.appform.dropwizard.actors.exceptionhandler.handlers.ExceptionHandler;
 import io.appform.dropwizard.actors.exceptionhandler.handlers.MessageDropHandler;
 import io.appform.dropwizard.actors.exceptionhandler.handlers.MessageSidelineHandler;
 import io.appform.dropwizard.actors.observers.TerminalRMQObserver;
+import io.appform.dropwizard.actors.retry.DeliveryAction;
 import io.appform.dropwizard.actors.retry.RetryStrategy;
 import io.appform.dropwizard.actors.retry.RetryStrategyFactory;
 import io.appform.dropwizard.actors.retry.WaitMode;
 import io.appform.dropwizard.actors.retry.config.CountLimitedFixedWaitRetryConfig;
+import io.appform.dropwizard.actors.retry.config.RetryConfig;
+import io.dropwizard.jackson.Jackson;
 import java.io.IOException;
 import java.util.Map;
-import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -85,10 +89,10 @@ class HandlerAsyncRetryTest {
 
     @Test
     void successfulRetryHandoffAcksDeliveryAndResetsRunningFlag() throws Exception {
-        when(retryStrategy.execute(any(), eq(QUEUE), any(byte[].class), any()))
+        when(retryStrategy.executeForDelivery(any(), eq(QUEUE), any(byte[].class), any()))
                 .thenAnswer(invocation -> {
                     assertTrue(handler.isRunning());
-                    return ((Callable<?>) invocation.getArgument(0)).call();
+                    return DeliveryAction.ACK;
                 });
 
         deliver(handler, DELIVERY_TAG);
@@ -108,7 +112,7 @@ class HandlerAsyncRetryTest {
             observed.set(error);
             return false;
         }, new MessageSidelineHandler(new SidelineConfig()));
-        when(retryStrategy.execute(any(), eq(QUEUE), any(byte[].class), any()))
+        when(retryStrategy.executeForDelivery(any(), eq(QUEUE), any(byte[].class), any()))
                 .thenAnswer(invocation -> {
                     assertTrue(defaultPolicyHandler.isRunning());
                     throw new RetryException(3, mock(Attempt.class));
@@ -125,24 +129,24 @@ class HandlerAsyncRetryTest {
     }
 
     @Test
-    void retrySchedulingFailurePropagatesWithoutSettlingDeliveryOrApplyingDropPolicy() throws Exception {
+    void requeueActionRequeuesOnlyThisDeliveryAndBypassesDropPolicy() throws Exception {
         var errorCheckInvoked = new AtomicBoolean(false);
         var dropHandler = spy(new MessageDropHandler(new DropConfig()));
         var dropPolicyHandler = handler(error -> {
             errorCheckInvoked.set(true);
             return true;
         }, dropHandler);
-        when(retryStrategy.execute(any(), eq(QUEUE), any(byte[].class), any()))
+        when(retryStrategy.executeForDelivery(any(), eq(QUEUE), any(byte[].class), any()))
                 .thenAnswer(invocation -> {
                     assertTrue(dropPolicyHandler.isRunning());
-                    throw new RetrySchedulingException("Retry handoff failed", new IOException("broker unreachable"));
+                    return DeliveryAction.REQUEUE;
                 });
 
-        assertThrows(RetrySchedulingException.class, () -> deliver(dropPolicyHandler, DELIVERY_TAG));
+        deliver(dropPolicyHandler, DELIVERY_TAG);
 
         assertFalse(errorCheckInvoked.get());
         verify(dropHandler, never()).handle();
-        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        verify(channel).basicNack(DELIVERY_TAG, false, true);
         verify(channel, never()).abort();
         verify(channel, never()).basicAck(anyLong(), anyBoolean());
         verify(channel, never()).basicReject(anyLong(), anyBoolean());
@@ -189,30 +193,38 @@ class HandlerAsyncRetryTest {
     }
 
     @Test
-    void realRetryChainPropagatesWhenBrokerCannotConfirmHandoff() throws Exception {
+    void configuredExceptionPolicySidelinesWhenBrokerCannotConfirmHandoff() throws Exception {
         var connection = mock(RMQConnection.class);
         var topology = mock(Channel.class);
         var publisher = mock(Channel.class);
         when(publisher.isOpen()).thenReturn(true);
         when(connection.getRootObserver()).thenReturn(new TerminalRMQObserver());
         when(connection.newChannel()).thenReturn(topology, publisher);
-        var config = new CountLimitedFixedWaitRetryConfig();
-        config.setWaitMode(WaitMode.ASYNC);
-        config.setMaxAttempts(4);
+        var config = Jackson.newObjectMapper(new YAMLFactory()).readValue("""
+                type: COUNT_LIMITED_FIXED_WAIT
+                waitMode: ASYNC
+                maxAttempts: 4
+                onHandoffFailure: EXCEPTION_POLICY
+                """, RetryConfig.class);
         var strategy = new RetryStrategyFactory().create(config, new ActorConfig(), connection, "exchange", QUEUE);
         doThrow(new IOException("broker unavailable")).when(publisher)
                 .waitForConfirmsOrDie(RetryStrategyFactory.DEFAULT_CONFIRM_TIMEOUT_MS);
-        var realHandler = new Handler<>(channel, mapper, TestMessage.class, 1, error -> false, strategy,
-                new MessageSidelineHandler(new SidelineConfig()), (message, metadata) -> {
-                    throw new IOException("business failure");
-                }, (message, metadata) -> true, new TerminalRMQObserver(), QUEUE);
+        var observed = new AtomicReference<Throwable>();
+        var realHandler = new Handler<>(channel, mapper, TestMessage.class, 1, error -> {
+            observed.set(error);
+            return false;
+        }, strategy, new MessageSidelineHandler(new SidelineConfig()), (message, metadata) -> {
+            throw new IOException("business failure");
+        }, (message, metadata) -> true, new TerminalRMQObserver(), QUEUE);
         strategy.start();
         try {
-            var failure = assertThrows(RetrySchedulingException.class, () -> deliver(realHandler, DELIVERY_TAG));
+            deliver(realHandler, DELIVERY_TAG);
+
+            var failure = assertInstanceOf(RetrySchedulingException.class, observed.get());
             assertInstanceOf(IOException.class, failure.getCause());
             verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
             verify(channel, never()).basicAck(anyLong(), anyBoolean());
-            verify(channel, never()).basicReject(anyLong(), anyBoolean());
+            verify(channel).basicReject(DELIVERY_TAG, false);
             assertFalse(realHandler.isRunning());
             verify(publisher).basicPublish(anyString(), eq(QUEUE), eq(true), any(), any(byte[].class));
         } finally {
@@ -221,8 +233,35 @@ class HandlerAsyncRetryTest {
     }
 
     @Test
+    void propagatedSchedulingFailureUsesDropPolicy() throws Exception {
+        when(retryStrategy.executeForDelivery(any(), eq(QUEUE), any(byte[].class), any()))
+                .thenThrow(new RetrySchedulingException("broker unavailable", null));
+
+        deliver(handler(error -> false, new MessageDropHandler(new DropConfig())), DELIVERY_TAG);
+
+        verify(channel).basicAck(DELIVERY_TAG, false);
+        verify(channel, never()).basicReject(anyLong(), anyBoolean());
+        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+    }
+
+    @Test
+    void failedNackPropagatesWithoutASecondSettlement() throws Exception {
+        when(retryStrategy.executeForDelivery(any(), eq(QUEUE), any(byte[].class), any()))
+                .thenReturn(DeliveryAction.REQUEUE);
+        var failure = new IOException("channel closed before nack");
+        doThrow(failure).when(channel).basicNack(DELIVERY_TAG, false, true);
+
+        assertSame(failure, assertThrows(IOException.class, () -> deliver(handler, DELIVERY_TAG)));
+
+        verify(channel).basicNack(DELIVERY_TAG, false, true);
+        verify(channel, never()).basicAck(anyLong(), anyBoolean());
+        verify(channel, never()).basicReject(anyLong(), anyBoolean());
+        assertFalse(handler.isRunning());
+    }
+
+    @Test
     void permanentSchedulingRejectionUsesSidelinePolicyWithoutRequeue() throws Exception {
-        when(retryStrategy.execute(any(), eq(QUEUE), any(byte[].class), any()))
+        when(retryStrategy.executeForDelivery(any(), eq(QUEUE), any(byte[].class), any()))
                 .thenThrow(new RetrySchedulingRejectedException("Delay level limit reached"));
 
         deliver(handler, DELIVERY_TAG);
@@ -236,7 +275,7 @@ class HandlerAsyncRetryTest {
     @Test
     void permanentSchedulingRejectionUsesDropPolicyWithoutRequeue() throws Exception {
         var dropHandler = handler(error -> false, new MessageDropHandler(new DropConfig()));
-        when(retryStrategy.execute(any(), eq(QUEUE), any(byte[].class), any()))
+        when(retryStrategy.executeForDelivery(any(), eq(QUEUE), any(byte[].class), any()))
                 .thenThrow(new RetrySchedulingRejectedException("Delay level limit reached"));
 
         deliver(dropHandler, DELIVERY_TAG);
@@ -255,8 +294,8 @@ class HandlerAsyncRetryTest {
             errorCheckInvoked.set(true);
             return true;
         }, dropHandler);
-        when(retryStrategy.execute(any(), eq(QUEUE), any(byte[].class), any()))
-                .thenAnswer(invocation -> ((Callable<?>) invocation.getArgument(0)).call());
+        when(retryStrategy.executeForDelivery(any(), eq(QUEUE), any(byte[].class), any()))
+                .thenReturn(DeliveryAction.ACK);
         doThrow(new IOException("channel closed before ack")).when(channel).basicAck(DELIVERY_TAG, false);
 
         assertThrows(IOException.class, () -> deliver(ackFailureHandler, DELIVERY_TAG));
@@ -278,7 +317,8 @@ class HandlerAsyncRetryTest {
             errorCheckInvoked.set(true);
             return true;
         }, dropHandler);
-        when(retryStrategy.execute(any(), eq(QUEUE), any(byte[].class), any())).thenReturn(false);
+        when(retryStrategy.executeForDelivery(any(), eq(QUEUE), any(byte[].class), any()))
+                .thenReturn(DeliveryAction.REJECT);
         doThrow(new IOException("channel closed before reject")).when(channel).basicReject(DELIVERY_TAG, false);
 
         assertThrows(IOException.class,

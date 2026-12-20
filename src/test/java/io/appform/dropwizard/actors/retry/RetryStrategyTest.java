@@ -73,6 +73,8 @@ class RetryStrategyTest {
         var strategy = factory.create(new NoRetryConfig());
         assertTrue(strategy.execute(() -> true, null, null, null));
         assertFalse(strategy.execute(() -> false, null, null, null));
+        assertEquals(DeliveryAction.ACK, strategy.executeForDelivery(() -> true, null, null, null));
+        assertEquals(DeliveryAction.REJECT, strategy.executeForDelivery(() -> false, null, null, null));
         var failure = new IOException("failure");
         var error = assertThrows(ExecutionException.class, () -> strategy.execute(() -> {
             throw failure;

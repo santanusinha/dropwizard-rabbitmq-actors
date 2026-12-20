@@ -11,13 +11,20 @@ import io.appform.dropwizard.actors.actor.QueueType;
 import io.appform.dropwizard.actors.base.utils.NamingUtils;
 import io.appform.dropwizard.actors.connectivity.PublishingChannel;
 import io.appform.dropwizard.actors.connectivity.RMQConnection;
+import io.appform.dropwizard.actors.observers.PublishMessageDetails;
+import io.appform.dropwizard.actors.observers.PublishObserverContext;
+import io.appform.dropwizard.actors.observers.RMQObserver;
 import io.appform.dropwizard.actors.observers.TerminalRMQObserver;
 import io.appform.dropwizard.actors.retry.ActorRetryerBuilder;
+import io.appform.dropwizard.actors.retry.config.TtlRequeueConfig;
+import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -66,13 +73,38 @@ class TtlRequeueRetrySchedulerTest {
 
     @Test
     void startDeclaresDurableWaitingTopologyOnce() throws Exception {
+        assertTrue(scheduler.getActiveRetryQueues().isEmpty());
         scheduler.start();
         scheduler.start();
+        assertEquals(Map.of(100L, waiting()), scheduler.getActiveRetryQueues());
         verify(topology).exchangeDeclare(waiting(), "fanout", true);
         verify(connection).ensure(topology, waiting(), "", waiting(),
                 Map.of("x-queue-type", "quorum", "x-message-ttl", 100L, "x-dead-letter-exchange", "exchange"));
         verify(topology).close();
         verify(connection).newChannel();
+    }
+
+    @Test
+    void queueScopedSnapshotIsVisibleOnlyAfterAllDeclarationsSucceed() throws Exception {
+        var queue = NamingUtils.queueName("prefix", "worker");
+        var first = queue + "_RETRY_classic_100";
+        var second = queue + "_RETRY_classic_200";
+        var policy = ActorRetryerBuilder.<Boolean>newBuilder()
+                .withStopStrategy(StopStrategies.stopAfterAttempt(3))
+                .withWaitStrategy(WaitStrategies.incrementingWait(100, TimeUnit.MILLISECONDS,
+                        100, TimeUnit.MILLISECONDS)).build();
+        var config = new TtlRequeueConfig().setIsolationScope(TtlRequeueRetryScheduler.IsolationScope.QUEUE);
+        scheduler = new TtlRequeueRetryScheduler(connection, policy, new ActorConfig(), "exchange", queue, config,
+                new PublishingChannel(connection, 5000));
+        when(connection.newChannel()).thenReturn(topology);
+        doThrow(new IOException("declaration failed")).doNothing().when(connection)
+                .ensure(eq(topology), eq(second), eq(""), eq(second), anyMap());
+
+        assertThrows(IOException.class, scheduler::start);
+        assertTrue(scheduler.getActiveRetryQueues().isEmpty());
+
+        scheduler.start();
+        assertEquals(Map.of(100L, first, 200L, second), scheduler.getActiveRetryQueues());
     }
 
     @Test
@@ -95,7 +127,7 @@ class TtlRequeueRetrySchedulerTest {
     void confirmedPublishPreservesPayloadAndHeadersWithoutMutatingOriginal() throws Exception {
         scheduler.start();
         var originalHeaders = new HashMap<String, Object>(Map.of("custom", "value", "x-delay", 5000,
-                "message-published-at", 800L));
+                "message-published-at", 800L, "CC", List.of("other"), "BCC", List.of("hidden")));
         var original = new AMQP.BasicProperties.Builder().messageId("message").deliveryMode(2)
                 .expiration("20").headers(originalHeaders).build();
         scheduler.schedule("queue_1", body, original, new RetryState(2, 900), 100);
@@ -109,9 +141,41 @@ class TtlRequeueRetrySchedulerTest {
         assertNull(published.getExpiration());
         assertEquals("20", original.getExpiration());
         assertEquals(5000, originalHeaders.get("x-delay"));
+        assertEquals(List.of("other"), original.getHeaders().get("CC"));
+        assertEquals(List.of("hidden"), original.getHeaders().get("BCC"));
+        assertFalse(published.getHeaders().containsKey("CC"));
+        assertFalse(published.getHeaders().containsKey("BCC"));
         assertFalse(published.getHeaders().containsKey("x-delay"));
         assertEquals("value", published.getHeaders().get("custom"));
         assertEquals(800L, published.getHeaders().get("message-published-at"));
+        assertEquals(new RetryState(2, 900), scheduler.restoreState("queue_1", published, 1000));
+    }
+
+    @Test
+    void observerEnrichmentCannotRedirectRetryOrChangeItsAttemptAndDelay() throws Exception {
+        var observer = mock(RMQObserver.class);
+        when(connection.getRootObserver()).thenReturn(observer);
+        when(observer.executePublish(any(), any())).thenAnswer(invocation -> {
+            PublishObserverContext context = invocation.getArgument(0);
+            Function<PublishMessageDetails, ?> publish = invocation.getArgument(1);
+            var modified = context.getMessageProperties().builder().expiration("1")
+                    .headers(Map.of("trace", "t1", "CC", List.of("other"), "BCC", List.of("hidden"),
+                            "x-delay", 5000, "x-actor-retry-queue", "other"))
+                    .build();
+            return publish.apply(PublishMessageDetails.builder().messageProperties(modified).build());
+        });
+        scheduler = scheduler("exchange", QueueType.QUORUM);
+        scheduler.start();
+        scheduler.schedule("queue_1", body, new AMQP.BasicProperties(), new RetryState(2, 900), 100);
+
+        var captured = ArgumentCaptor.forClass(AMQP.BasicProperties.class);
+        verify(publisher).basicPublish(eq(waiting()), eq("queue_1"), eq(true), captured.capture(), same(body));
+        var published = captured.getValue();
+        assertEquals("t1", published.getHeaders().get("trace"));
+        assertFalse(published.getHeaders().containsKey("CC"));
+        assertFalse(published.getHeaders().containsKey("BCC"));
+        assertFalse(published.getHeaders().containsKey("x-delay"));
+        assertNull(published.getExpiration());
         assertEquals(new RetryState(2, 900), scheduler.restoreState("queue_1", published, 1000));
     }
 
@@ -135,12 +199,25 @@ class TtlRequeueRetrySchedulerTest {
         assertThrows(RetrySchedulingException.class, () -> scheduler.schedule("queue", body,
                 new AMQP.BasicProperties(), new RetryState(2, 900), 100));
         scheduler.start();
+        var snapshot = scheduler.getActiveRetryQueues();
+        assertThrows(UnsupportedOperationException.class, snapshot::clear);
         scheduler.stop();
+        assertTrue(scheduler.getActiveRetryQueues().isEmpty());
+        assertEquals(Map.of(100L, waiting()), snapshot);
         assertThrows(RetrySchedulingException.class, () -> scheduler.schedule("queue", body,
                 new AMQP.BasicProperties(), new RetryState(2, 900), 100));
         when(connection.newChannel()).thenReturn(topology);
         scheduler.start();
+        assertEquals(snapshot, scheduler.getActiveRetryQueues());
         verify(topology, times(2)).exchangeDeclare(waiting(), "fanout", true);
+    }
+
+    @Test
+    void undeclaredDelayFailsHandoffWithoutPublishing() throws Exception {
+        scheduler.start();
+        assertThrows(RetrySchedulingException.class, () -> scheduler.schedule("queue", body,
+                new AMQP.BasicProperties(), new RetryState(2, 900), 200));
+        verify(publisher, never()).basicPublish(anyString(), anyString(), anyBoolean(), any(), any());
     }
 
     @Test

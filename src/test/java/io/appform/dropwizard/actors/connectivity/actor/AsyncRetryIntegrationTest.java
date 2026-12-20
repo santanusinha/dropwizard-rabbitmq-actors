@@ -140,6 +140,39 @@ public class AsyncRetryIntegrationTest {
         return actor;
     }
 
+    private MessageHandlingFunction<TestMessage, Boolean> failOnce(List<String> targets) {
+        return (message, metadata) -> {
+            targets.add(Objects.toString(metadata.getHeaders().get(RETRY_QUEUE_HEADER), "initial"));
+            if (targets.size() == 1) {
+                throw new IllegalStateException("fail first attempt");
+            }
+            return true;
+        };
+    }
+
+    @Test
+    void sharedDelayQueueReturnsEachRetryOnlyToItsOwnActorAfterCarbonCopy() throws Exception {
+        val aTargets = new CopyOnWriteArrayList<String>();
+        val bTargets = new CopyOnWriteArrayList<String>();
+        val a = startActor("copy-a", asyncRetry(2, 300), failOnce(aTargets));
+        val b = startActor("copy-b", asyncRetry(2, 300), failOnce(bTargets));
+        try {
+            val queueA = a.getConsumeActor().getQueueName();
+            val queueB = b.getConsumeActor().getQueueName();
+            val properties = new AMQP.BasicProperties.Builder().deliveryMode(2)
+                    .headers(Map.of("CC", List.of(queueB))).build();
+            a.publish(new TestMessage("copied"), properties);
+
+            await().during(1, TimeUnit.SECONDS).atMost(15, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertEquals(List.of("initial", queueA), aTargets);
+                assertEquals(List.of("initial", queueB), bTargets);
+            });
+        } finally {
+            a.stop();
+            b.stop();
+        }
+    }
+
     /**
      * A failed delivery is redelivered by the broker only after the configured wait: the delay between the
      * first attempt and the redelivery matches the retry wait, and the redelivered message succeeds and is acked.

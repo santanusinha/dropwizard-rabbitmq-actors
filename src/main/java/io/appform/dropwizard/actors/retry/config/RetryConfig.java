@@ -18,6 +18,7 @@ package io.appform.dropwizard.actors.retry.config;
 
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
+import io.appform.dropwizard.actors.retry.HandoffFailureAction;
 import io.appform.dropwizard.actors.retry.RetryType;
 import io.appform.dropwizard.actors.retry.WaitMode;
 import java.util.Set;
@@ -55,6 +56,9 @@ public abstract class RetryConfig {
 
     @NotNull
     private WaitMode waitMode = WaitMode.SYNC;
+
+    @NotNull
+    private HandoffFailureAction onHandoffFailure = HandoffFailureAction.REQUEUE;
 
     protected RetryConfig(RetryType type) {
         this.type = type;

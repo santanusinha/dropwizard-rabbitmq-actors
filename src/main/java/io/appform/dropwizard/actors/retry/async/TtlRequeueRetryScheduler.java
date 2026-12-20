@@ -14,7 +14,7 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
@@ -23,6 +23,8 @@ import lombok.extern.slf4j.Slf4j;
 public class TtlRequeueRetryScheduler implements AsyncRetryScheduler {
 
     static final String DELAY_HEADER = "x-delay";
+    static final String CC_HEADER = "CC";
+    static final String BCC_HEADER = "BCC";
 
     private int maxRetryQueues = 10;
     private int maxPlannedAttempts = 10;
@@ -34,7 +36,7 @@ public class TtlRequeueRetryScheduler implements AsyncRetryScheduler {
     private final RMQConnection connection;
     private final PublishingChannel publisher;
     private final RetryPolicy<Boolean> retryPolicy;
-    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final ConcurrentHashMap<Long, String> activeRetryQueues = new ConcurrentHashMap<>();
 
     public TtlRequeueRetryScheduler(@NonNull RMQConnection connection, @NonNull RetryPolicy<Boolean> retryPolicy,
         @NonNull ActorConfig actorConfig, @NonNull String exchange, String queueName, @Nullable TtlRequeueConfig config,
@@ -55,7 +57,7 @@ public class TtlRequeueRetryScheduler implements AsyncRetryScheduler {
 
     @Override
     public synchronized void start() throws Exception {
-        if (running.get()) {
+        if (!activeRetryQueues.isEmpty()) {
             return;
         }
         var delays = AsyncRetryer.getPossibleDelays(retryPolicy, maxPlannedAttempts, true);
@@ -63,21 +65,29 @@ public class TtlRequeueRetryScheduler implements AsyncRetryScheduler {
             throw new RetrySchedulingRejectedException("Retry policy needs " + delays.size()
                     + " retry queues, more than the allowed " + maxRetryQueues);
         }
+        if (delays.isEmpty()) {
+            return;
+        }
         publisher.start();
-        declareTopology(delays);
-        running.set(true);
+        activeRetryQueues.putAll(declareTopology(delays));
+    }
+
+    public synchronized Map<Long, String> getActiveRetryQueues() {
+        return Map.copyOf(activeRetryQueues);
     }
 
     @Override
     public synchronized void schedule(String queueName, byte[] body, AMQP.BasicProperties properties,
                                        RetryState nextState, long delayMs) throws Exception {
-        if (!running.get()) {
-            throw new RetrySchedulingException("Retry scheduler is not running", null);
+        var waitingQueue = activeRetryQueues.get(delayMs);
+        if (waitingQueue == null) {
+            throw new RetrySchedulingException("No active retry queue for delay " + delayMs + " ms", null);
         }
         try {
-            publisher.publish(waitingQueue(delayMs), waitingQueue(delayMs),
-                    queueName, mergedProperties(properties, queueName, nextState).builder().expiration(null).build(),
-                    body);
+            var retryProperties = mergedProperties(properties, queueName, nextState);
+            publisher.publish(waitingQueue, waitingQueue, queueName, retryProperties,
+                    observed -> observed == retryProperties ? observed : mergedProperties(observed, queueName, nextState),
+                    () -> body);
         } catch (Exception error) {
             throw new RetrySchedulingException("TTL Retry Requeue failed", error);
         }
@@ -86,7 +96,7 @@ public class TtlRequeueRetryScheduler implements AsyncRetryScheduler {
 
     @Override
     public synchronized void stop() throws Exception {
-        running.set(false);
+        activeRetryQueues.clear();
         publisher.close();
     }
 
@@ -96,7 +106,8 @@ public class TtlRequeueRetryScheduler implements AsyncRetryScheduler {
         return isolationScope == IsolationScope.QUEUE ? name : NamingUtils.prefixWithNamespace(name);
     }
 
-    private void declareTopology(Collection<Long> delays) throws Exception {
+    private Map<Long, String> declareTopology(Collection<Long> delays) throws Exception {
+        var queues = new HashMap<Long, String>();
         try (var topology = connection.newChannel()) {
             for (var delay : delays) {
                 var waitingQueue = waitingQueue(delay);
@@ -107,10 +118,12 @@ public class TtlRequeueRetryScheduler implements AsyncRetryScheduler {
                 arguments.put("x-dead-letter-exchange", exchange);
                 topology.exchangeDeclare(waitingQueue, "fanout", true);
                 connection.ensure(topology, waitingQueue, "", waitingQueue, arguments);
+                queues.put(delay, waitingQueue);
                 log.info("Declared async retry waiting queue: {}, delayMs: {}, dead-letters to: {}",
                     waitingQueue, delay, exchange);
             }
         }
+        return queues;
     }
 
     private static AMQP.BasicProperties mergedProperties(AMQP.BasicProperties properties,
@@ -120,10 +133,13 @@ public class TtlRequeueRetryScheduler implements AsyncRetryScheduler {
             merged.putAll(properties.getHeaders());
         }
         merged.remove(DELAY_HEADER);
+        // dead-lettering also routes on CC/BCC, which would deliver the retry to other queues
+        merged.remove(CC_HEADER);
+        merged.remove(BCC_HEADER);
         merged.put(RETRY_QUEUE_HEADER, queueName);
         merged.put(RETRY_ATTEMPT_HEADER, nextState.attemptNumber());
         merged.put(RETRY_STARTED_AT_HEADER, nextState.startedAt());
-        return properties.builder().headers(merged).build();
+        return properties.builder().headers(merged).expiration(null).build();
     }
 
     public static String getQueuePrefix(@NonNull String identifier, @NonNull String queueType) {
