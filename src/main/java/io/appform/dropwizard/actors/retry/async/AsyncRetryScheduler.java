@@ -13,7 +13,7 @@ public interface AsyncRetryScheduler {
     /**
      * Completes the retry handoff before returning. Permanent rejections should throw
      * {@link RetrySchedulingRejectedException}. Transport failures should throw
-     * {@link RetrySchedulingException}, on which the consumer requeues the original delivery.
+     * {@link RetrySchedulingException} so {@link AsyncRetryer} can apply the handoff policy.
      */
     void schedule(String queueName, byte[] body, AMQP.BasicProperties properties,
         RetryState nextState, long delayMs) throws Exception;

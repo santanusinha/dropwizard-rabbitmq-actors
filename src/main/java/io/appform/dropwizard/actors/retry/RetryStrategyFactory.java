@@ -37,6 +37,7 @@ import io.appform.dropwizard.actors.retry.impl.NoRetryStrategy;
 import io.appform.dropwizard.actors.retry.impl.TimeLimitedExponentialWaitRetryStrategy;
 import io.appform.dropwizard.actors.retry.impl.TimeLimitedFixedWaitRetryStrategy;
 import io.appform.dropwizard.actors.retry.impl.TimeLimitedIncrementalWaitRetryStrategy;
+import java.time.Clock;
 import java.util.Objects;
 
 /**
@@ -71,11 +72,10 @@ public class RetryStrategyFactory {
         var confirmTimeoutMs = ttlRequeue == null || ttlRequeue.getConfirmTimeout() == null
                 ? DEFAULT_CONFIRM_TIMEOUT_MS
                 : ttlRequeue.getConfirmTimeout().toMilliseconds();
-        var asyncRetryer = new AsyncRetryer(retryPolicy,
-            new TtlRequeueRetryScheduler(connection, retryPolicy, actorConfig, exchange, queueName, ttlRequeue,
-                    new PublishingChannel(connection, confirmTimeoutMs))
-        );
-        return strategy.setActorRetryer(asyncRetryer);
+        var scheduler = new TtlRequeueRetryScheduler(connection, retryPolicy, actorConfig, exchange, queueName,
+                ttlRequeue, new PublishingChannel(connection, confirmTimeoutMs));
+        return strategy.setActorRetryer(new AsyncRetryer(retryPolicy, scheduler, Clock.systemDefaultZone(),
+                retryConfig.getOnHandoffFailure()));
     }
 
     protected RetryStrategy createStrategy(RetryConfig config) {

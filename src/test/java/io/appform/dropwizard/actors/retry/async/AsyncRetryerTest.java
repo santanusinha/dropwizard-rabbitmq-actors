@@ -5,6 +5,8 @@ import com.github.rholder.retry.StopStrategies;
 import com.github.rholder.retry.WaitStrategies;
 import com.rabbitmq.client.AMQP;
 import io.appform.dropwizard.actors.retry.ActorRetryerBuilder;
+import io.appform.dropwizard.actors.retry.DeliveryAction;
+import io.appform.dropwizard.actors.retry.HandoffFailureAction;
 import io.appform.dropwizard.actors.retry.RetryPolicy;
 import io.appform.dropwizard.actors.retry.WaitMode;
 import java.io.IOException;
@@ -49,6 +51,8 @@ class AsyncRetryerTest {
         var retryer = retryer(policy());
         assertTrue(retryer.call(() -> true, QUEUE, body, properties));
         assertFalse(retryer.call(() -> false, QUEUE, body, properties));
+        assertEquals(DeliveryAction.ACK, retryer.callForDelivery(() -> true, QUEUE, body, properties));
+        assertEquals(DeliveryAction.REJECT, retryer.callForDelivery(() -> false, QUEUE, body, properties));
         verify(scheduler, never()).schedule(anyString(), any(), any(), any(), anyLong());
     }
 
@@ -67,7 +71,7 @@ class AsyncRetryerTest {
     void eligibleFailureExecutesOnceAndSchedulesOriginalDelivery() throws Exception {
         var retryer = retryer(policy());
         var attempts = new AtomicInteger();
-        assertTrue(retryer.call(() -> {
+        assertEquals(DeliveryAction.ACK, retryer.callForDelivery(() -> {
             attempts.incrementAndGet();
             throw new IOException();
         }, QUEUE, body, properties));
@@ -121,23 +125,43 @@ class AsyncRetryerTest {
     }
 
     @Test
-    void permanentSchedulingRejectionIsNotConvertedIntoTransportFailure() throws Exception {
-        var failure = new RetrySchedulingRejectedException("unsupported delay");
+    void failedHandoffReturnsRequeueByDefault() throws Exception {
+        var failure = new RetrySchedulingException("handoff failed", new IOException());
         doThrow(failure).when(scheduler).schedule(QUEUE, body, properties, new RetryState(2, STARTED_AT), 100);
-        assertSame(failure, assertThrows(RetrySchedulingRejectedException.class, () -> retryer(policy()).call(() -> {
+
+        assertEquals(DeliveryAction.REQUEUE, retryer(policy()).callForDelivery(() -> {
+            throw new IOException();
+        }, QUEUE, body, properties));
+    }
+
+    @Test
+    void exceptionPolicyPropagatesOriginalSchedulingFailure() throws Exception {
+        var retryer = new AsyncRetryer(policy(), scheduler, clock, HandoffFailureAction.EXCEPTION_POLICY);
+        var failure = new RetrySchedulingException("handoff failed", new IOException());
+        doThrow(failure).when(scheduler).schedule(QUEUE, body, properties, new RetryState(2, STARTED_AT), 100);
+
+        assertSame(failure, assertThrows(RetrySchedulingException.class, () -> retryer.callForDelivery(() -> {
             throw new IOException();
         }, QUEUE, body, properties)));
     }
 
     @Test
-    void interruptedSchedulingPreservesInterruptFlag() throws Exception {
+    void permanentSchedulingRejectionIsNotConvertedIntoTransportFailure() throws Exception {
+        var failure = new RetrySchedulingRejectedException("unsupported delay");
+        doThrow(failure).when(scheduler).schedule(QUEUE, body, properties, new RetryState(2, STARTED_AT), 100);
+        assertSame(failure, assertThrows(RetrySchedulingRejectedException.class, () -> retryer(policy()).callForDelivery(() -> {
+            throw new IOException();
+        }, QUEUE, body, properties)));
+    }
+
+    @Test
+    void interruptedSchedulingRequestsRequeueAndPreservesInterruptFlag() throws Exception {
         doThrow(new InterruptedException()).when(scheduler)
                 .schedule(QUEUE, body, properties, new RetryState(2, STARTED_AT), 100);
         try {
-            var error = assertThrows(RetrySchedulingException.class, () -> retryer(policy()).call(() -> {
+            assertEquals(DeliveryAction.REQUEUE, retryer(policy()).callForDelivery(() -> {
                 throw new IOException();
             }, QUEUE, body, properties));
-            assertInstanceOf(InterruptedException.class, error.getCause());
             assertTrue(Thread.currentThread().isInterrupted());
         } finally {
             Thread.interrupted();

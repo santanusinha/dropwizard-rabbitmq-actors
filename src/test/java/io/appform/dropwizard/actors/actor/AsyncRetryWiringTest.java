@@ -9,6 +9,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -382,7 +383,7 @@ class AsyncRetryWiringTest {
     }
 
     @Test
-    void consumerStopsAfterFailedRetryHandoff() throws Exception {
+    void consumerRequeuesOnFailedHandoffAndCanScheduleAnotherRetryBeforeStop() throws Exception {
         var actor = startActor(actorConfig(asyncRetry(3), false, null, null));
         var main = consumerOn(QUEUE);
         deliverFailingMessage(main, 51L);
@@ -390,12 +391,16 @@ class AsyncRetryWiringTest {
         doThrow(new IOException("broker unavailable"))
                 .when(publisher).waitForConfirmsOrDie(CONFIRM_TIMEOUT_MS);
         try {
-            org.junit.jupiter.api.Assertions.assertThrows(
-                    io.appform.dropwizard.actors.retry.async.RetrySchedulingException.class,
-                    () -> deliverFailingMessage(main, 52L));
+            deliverFailingMessage(main, 52L);
+            verify(main.channel()).basicNack(52L, false, true);
+            verify(main.channel(), never()).basicAck(eq(52L), anyBoolean());
+            verify(main.channel(), never()).basicReject(anyLong(), anyBoolean());
+            verify(main.channel(), never()).close();
+
+            deliverFailingMessage(main, 53L);
+            verify(main.channel()).basicAck(53L, false);
             assertTimeoutPreemptively(java.time.Duration.ofMillis(500), actor::stop);
 
-            verify(main.channel(), never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
             verify(main.channel()).basicCancel(main.tag());
             verify(main.channel()).close();
             verify(publisher, times(2)).basicPublish(anyString(), anyString(), anyBoolean(), any(), any());

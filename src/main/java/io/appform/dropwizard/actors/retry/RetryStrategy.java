@@ -60,6 +60,12 @@ public abstract class RetryStrategy {
         return actorRetryer.call(callable, queueName, body, properties);
     }
 
+    /** Returns the broker action, including REQUEUE, which the boolean execute methods cannot represent. */
+    public DeliveryAction executeForDelivery(Callable<Boolean> callable, String queueName, byte[] body,
+                                             AMQP.BasicProperties properties) throws Exception {
+        return actorRetryer.callForDelivery(callable, queueName, body, properties);
+    }
+
     public void start() throws Exception {
         actorRetryer.start();
     }

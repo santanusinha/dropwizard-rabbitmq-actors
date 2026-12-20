@@ -2,6 +2,8 @@ package io.appform.dropwizard.actors.retry.async;
 
 import com.github.rholder.retry.RetryException;
 import com.rabbitmq.client.AMQP;
+import io.appform.dropwizard.actors.retry.DeliveryAction;
+import io.appform.dropwizard.actors.retry.HandoffFailureAction;
 import io.appform.dropwizard.actors.retry.RetryPolicy;
 import io.appform.dropwizard.actors.retry.WaitMode;
 import java.time.Clock;
@@ -24,11 +26,18 @@ public class AsyncRetryer implements ActorRetryer {
     private final Clock clock;
     private final RetryPolicy<Boolean> retryPolicy;
     private final AsyncRetryScheduler asyncRetryScheduler;
+    private final HandoffFailureAction onHandoffFailure;
 
-    public AsyncRetryer(RetryPolicy<Boolean> retryPolicy, AsyncRetryScheduler asyncRetryScheduler, Clock clock) {
+    public AsyncRetryer(RetryPolicy<Boolean> retryPolicy, AsyncRetryScheduler asyncRetryScheduler, Clock clock,
+                        HandoffFailureAction onHandoffFailure) {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.retryPolicy = Objects.requireNonNull(retryPolicy, "retryPolicy");
         this.asyncRetryScheduler = Objects.requireNonNull(asyncRetryScheduler, "asyncRetryScheduler");
+        this.onHandoffFailure = Objects.requireNonNullElse(onHandoffFailure, HandoffFailureAction.REQUEUE);
+    }
+
+    public AsyncRetryer(RetryPolicy<Boolean> retryPolicy, AsyncRetryScheduler asyncRetryScheduler, Clock clock) {
+        this(retryPolicy, asyncRetryScheduler, clock, HandoffFailureAction.REQUEUE);
     }
 
     public AsyncRetryer(RetryPolicy<Boolean> retryPolicy, AsyncRetryScheduler asyncRetryScheduler) {
@@ -43,6 +52,20 @@ public class AsyncRetryer implements ActorRetryer {
     @Override
     public void stop() throws Exception {
         asyncRetryScheduler.stop();
+    }
+
+    @Override
+    public DeliveryAction callForDelivery(Callable<Boolean> callable, String queueName, byte[] body,
+                                          AMQP.BasicProperties properties) throws Exception {
+        try {
+            return ActorRetryer.super.callForDelivery(callable, queueName, body, properties);
+        } catch (RetrySchedulingException failure) {
+            if (onHandoffFailure == HandoffFailureAction.EXCEPTION_POLICY) {
+                throw failure;
+            }
+            log.error("Retry handoff failed on queue {}, requeueing the original delivery", queueName, failure);
+            return DeliveryAction.REQUEUE;
+        }
     }
 
     @Override
