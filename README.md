@@ -231,6 +231,7 @@ That thread waits between attempts before processing another message.
 ### ASYNC
 
 * Set `retryConfig.waitMode: ASYNC` to let the consumer process other messages between attempts.
+* By default `AsyncRetryer` becomes the retry strategy and uses `TtlRequeueRetryScheduler` to schedule a retry and publish a message that needs retrying to special `RETRY` queue which dead-letters back to its originally intended queue.
 * RabbitMQ holds each retry in a TTL queue, then routes it back to the original queue or shard.
 * The consumer acknowledges the original delivery only after RabbitMQ confirms the retry publish.
   A confirm timeout can lead to duplicate deliveries.
