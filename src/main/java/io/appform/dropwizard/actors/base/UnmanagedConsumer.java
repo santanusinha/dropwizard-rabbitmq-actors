@@ -247,12 +247,15 @@ public class UnmanagedConsumer<Message> {
             throw new IOException("No RabbitMQ channel available for queue " + queueName);
         }
         if (activeRun != run) {
+            // The run ended while acquiring the channel. stop() cannot see it yet, and RabbitMQ could recover it idle.
             connection.retireChannel(consumeChannel);
             return;
         }
         final Handler<Message> handler = new Handler<>(consumeChannel, mapper, clazz, prefetchCount, errorCheckFunction,
                 retryStrategy, exceptionHandler, handlerFunction, expiredMessageHandlingFunction, observer, queueName);
         if (activeRun != run) {
+            // Handler setup calls basicQos(); the run may have ended while waiting for the broker.
+            // Retire this channel before basicConsume() because the handler still is not tracked by stop().
             connection.retireChannel(consumeChannel);
             return;
         }
