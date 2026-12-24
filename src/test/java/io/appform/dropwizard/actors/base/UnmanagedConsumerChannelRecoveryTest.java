@@ -1,5 +1,6 @@
 package io.appform.dropwizard.actors.base;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -21,6 +22,7 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import io.appform.dropwizard.actors.connectivity.RMQConnection;
 import io.appform.dropwizard.actors.exceptionhandler.handlers.MessageSidelineHandler;
 import io.appform.dropwizard.actors.observers.TerminalRMQObserver;
@@ -28,6 +30,7 @@ import io.appform.dropwizard.actors.retry.impl.NoRetryStrategy;
 import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -51,7 +54,7 @@ class UnmanagedConsumerChannelRecoveryTest {
     }
 
     private Channel newChannel() throws Exception {
-        final Channel channel = mock(Channel.class);
+        final Channel channel = mock(AutorecoveringChannel.class);
         when(channel.isOpen()).thenReturn(true);
         when(channel.basicConsume(anyString(), anyBoolean(), anyString(), any(Consumer.class)))
                 .thenReturn("tag-" + channels.size());
@@ -110,7 +113,7 @@ class UnmanagedConsumerChannelRecoveryTest {
 
         fire(listeners.get(0), false, false);
 
-        verify(connection, timeout(RECREATION_WAIT_MS).times(2)).newChannel();
+        await().atMost(RECREATION_WAIT_MS, TimeUnit.MILLISECONDS).until(() -> channels.size() == 2);
         verify(channels.get(1), timeout(RECREATION_WAIT_MS))
                 .basicConsume(eq("q"), anyBoolean(), anyString(), any(Consumer.class));
     }
@@ -132,8 +135,11 @@ class UnmanagedConsumerChannelRecoveryTest {
         fire(listener, true, false);
         fire(listener, true, false);
 
-        verify(connection, timeout(RECREATION_WAIT_MS).times(2)).newChannel();
-        verify(channels.get(0)).abort();
+        await().atMost(RECREATION_WAIT_MS, TimeUnit.MILLISECONDS).until(() -> channels.size() == 2);
+        final AutorecoveringChannel retired = (AutorecoveringChannel) channels.get(0);
+        verify(retired).deleteRecordedConsumer("tag-0");
+        verify(retired, never()).abort();
+        verify(retired, never()).close();
         verify(channels.get(1), timeout(RECREATION_WAIT_MS))
                 .basicConsume(eq("q"), anyBoolean(), anyString(), any(Consumer.class));
         verify(connection, after(RECREATION_WAIT_MS).times(2)).newChannel();
@@ -142,6 +148,7 @@ class UnmanagedConsumerChannelRecoveryTest {
     @Test
     void failedSubscriptionDiscardsTheChannelWithoutSchedulingAnotherAttempt() throws Exception {
         final Channel channel = mock(Channel.class);
+        when(channel.isOpen()).thenReturn(true);
         when(connection.newChannel()).thenReturn(channel);
         doThrow(new IOException("subscription failed")).when(channel)
                 .basicConsume(anyString(), anyBoolean(), anyString(), any(Consumer.class));
@@ -151,6 +158,23 @@ class UnmanagedConsumerChannelRecoveryTest {
         verify(channel).abort();
         verify(channel, never()).addShutdownListener(any());
         verify(connection, times(1)).newChannel();
+    }
+
+    @Test
+    void replacementRemainsPendingWhenItsSubscriptionFails() throws Exception {
+        startedConsumer(1);
+        final Channel failed = mock(Channel.class);
+        final Channel replacement = mock(Channel.class);
+        doThrow(new IOException("connection lost during basicConsume")).when(failed)
+                .basicConsume(anyString(), anyBoolean(), anyString(), any(Consumer.class));
+        when(connection.newChannel()).thenReturn(failed, replacement);
+
+        fire(listeners.get(0), true, false);
+
+        verify(replacement, timeout(5_000))
+                .basicConsume(eq("q"), anyBoolean(), anyString(), any(Consumer.class));
+        verify(connection, times(3)).newChannel();
+        verify(failed, never()).abort();
     }
 
     @Test
@@ -167,6 +191,7 @@ class UnmanagedConsumerChannelRecoveryTest {
     void stopDuringChannelCreationPreventsSubscription() throws Exception {
         final UnmanagedConsumer<String> consumer = startedConsumer(1);
         final Channel late = mock(Channel.class);
+        when(late.isOpen()).thenReturn(true);
         when(connection.newChannel()).thenAnswer(invocation -> {
             consumer.stop();
             return late;

@@ -2,12 +2,15 @@ package io.appform.dropwizard.actors.connectivity.actor;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
+import com.rabbitmq.client.ShutdownSignalException;
 import io.appform.dropwizard.actors.TtlConfig;
 import io.appform.dropwizard.actors.actor.ActorConfig;
 import io.appform.dropwizard.actors.actor.ConsumerConfig;
@@ -27,6 +30,7 @@ import io.appform.dropwizard.actors.retry.config.CountLimitedFixedWaitRetryConfi
 import io.appform.dropwizard.actors.utils.RMQTestUtils;
 import io.dropwizard.testing.junit5.DropwizardAppExtension;
 import io.dropwizard.util.Duration;
+import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -38,6 +42,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.AfterAll;
@@ -46,6 +51,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.RabbitMQContainer;
 
 /**
@@ -101,9 +108,9 @@ class AsyncRetryConsumerLifecycleTest {
     @BeforeEach
     void beforeEach(final RabbitMQContainer rabbitMQContainer) throws Exception {
         broker = rabbitMQContainer;
-        connection = new RMQConnection(CONNECTION_NAME, RMQTestUtils.getRMQConfig(rabbitMQContainer),
+        connection = spy(new RMQConnection(CONNECTION_NAME, RMQTestUtils.getRMQConfig(rabbitMQContainer),
                 Executors.newFixedThreadPool(4), app.getEnvironment(), TtlConfig.builder().build(),
-                new TerminalRMQObserver());
+                new TerminalRMQObserver()));
         connection.start();
         final ConnectionFactory factory = new ConnectionFactory();
         factory.setHost(broker.getHost());
@@ -194,13 +201,16 @@ class AsyncRetryConsumerLifecycleTest {
         }
     }
 
-    @Test
-    void failedRetryHandoffRequeuesTheDeliveryAndRestoresTheConsumer() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedRetryHandoffRequeuesTheDeliveryAndRestoresTheConsumer(final boolean disconnectDuringReplacement)
+            throws Exception {
         final String exchange = EXCHANGE + "-failed-handoff";
         final String name = "lc-failed-handoff-actor";
         final String queue = NamingUtils.queueName(PREFIX, name);
         final AtomicInteger attempts = new AtomicInteger();
         final AtomicInteger redeliveries = new AtomicInteger();
+        final AtomicBoolean replacementFailed = new AtomicBoolean();
         final UnmanagedBaseActor<TestMessage> actor = startActor(name, exchange, 1, 4_000, (message, metadata) -> {
             if (attempts.incrementAndGet() == 1) {
                 throw new IllegalStateException("schedule a retry");
@@ -215,9 +225,26 @@ class AsyncRetryConsumerLifecycleTest {
             try (Channel channel = admin.createChannel()) {
                 channel.exchangeDelete(TtlRequeueRetryScheduler.getQueuePrefix(exchange, "classic") + "_4000");
             }
+            if (disconnectDuringReplacement) {
+                final AtomicBoolean disconnect = new AtomicBoolean(true);
+                doAnswer(invocation -> {
+                    if (disconnect.getAndSet(false)) {
+                        closeConnectionsNamed(CONNECTION_NAME);
+                        await().atMost(2, TimeUnit.SECONDS).until(() -> !connection.channel().isOpen());
+                        try {
+                            return invocation.callRealMethod();
+                        } catch (IOException | ShutdownSignalException e) {
+                            replacementFailed.set(true);
+                            throw e;
+                        }
+                    }
+                    return invocation.callRealMethod();
+                }).when(connection).newChannel();
+            }
             actor.publish(new TestMessage("m1"));
-            await().atMost(10, TimeUnit.SECONDS)
+            await().atMost(20, TimeUnit.SECONDS)
                     .until(() -> redeliveries.get() == 1 && consumers(queue) == 1);
+            assertEquals(disconnectDuringReplacement, replacementFailed.get());
 
             // The old consumer must not be resurrected during subsequent automatic connection recovery.
             closeConnectionsNamed(CONNECTION_NAME);
