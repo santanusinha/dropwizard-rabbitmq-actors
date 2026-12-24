@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -55,6 +56,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import lombok.SneakyThrows;
@@ -259,6 +261,38 @@ class AsyncRetryConsumerLifecycleTest {
     }
 
     @Test
+    void failureInErrorCheckDoesNotPermanentlyRemoveTheConsumer() throws Exception {
+        final String queue = "lc-error-check-failure";
+        final int baselineChannels = openChannels(CONNECTION_NAME);
+        final AtomicInteger attempts = new AtomicInteger();
+        final AtomicInteger errorChecks = new AtomicInteger();
+        final UnmanagedConsumer<TestMessage> consumer = new UnmanagedConsumer<>(queue, 1, 1, false, 0, null,
+                connection, mapper, new NoRetryStrategy(), new MessageSidelineHandler(null), TestMessage.class,
+                (message, metadata) -> {
+                    if (attempts.incrementAndGet() == 1) {
+                        throw new IllegalStateException("message processing failed");
+                    }
+                    return true;
+                }, (message, metadata) -> true, error -> {
+                    errorChecks.incrementAndGet();
+                    throw new IllegalStateException("error check failed", error);
+                });
+
+        try (Channel publisher = admin.createChannel()) {
+            publisher.queueDeclare(queue, false, false, false, null);
+            consumer.start();
+            try {
+                publisher.basicPublish("", queue, null, mapper.writeValueAsBytes(new TestMessage("m1")));
+                await().during(1, TimeUnit.SECONDS).atMost(10, TimeUnit.SECONDS).until(() ->
+                        attempts.get() == 2 && errorChecks.get() == 1 && consumers(queue) == 1
+                                && messages(queue) == 0 && openChannels(CONNECTION_NAME) == baselineChannels + 1);
+            } finally {
+                consumer.stop();
+            }
+        }
+    }
+
+    @Test
     void rejectedInitialSubscriptionDoesNotLeaveAChannelAfterReconnect() throws Exception {
         final int baselineChannels = openChannels(CONNECTION_NAME);
         final UnmanagedConsumer<TestMessage> consumer = unmanagedConsumer("lc-missing-queue", new NoRetryStrategy());
@@ -324,6 +358,41 @@ class AsyncRetryConsumerLifecycleTest {
             }
             return invocation.callRealMethod();
         }).when(connection).replaceChannel(any(Channel.class));
+    }
+
+    @Test
+    void channelAllocationWaitsForGracefulClose() throws Exception {
+        final Channel closing = spy(connection.newChannel());
+        final CompletableFuture<Void> closeEntered = new CompletableFuture<>();
+        final CompletableFuture<Void> finishClose = new CompletableFuture<>();
+        final CompletableFuture<Void> allocationStarted = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            invocation.callRealMethod();
+            closeEntered.complete(null);
+            finishClose.get(5, TimeUnit.SECONDS);
+            return null;
+        }).when(closing).close();
+
+        final var executor = Executors.newFixedThreadPool(2);
+        try {
+            final var close = executor.submit(() -> connection.closeChannelIfOpen(closing));
+            closeEntered.get(5, TimeUnit.SECONDS);
+            final var allocation = executor.submit(() -> {
+                allocationStarted.complete(null);
+                return connection.newChannel();
+            });
+            allocationStarted.get(5, TimeUnit.SECONDS);
+            assertThrows(TimeoutException.class, () -> allocation.get(200, TimeUnit.MILLISECONDS));
+
+            finishClose.complete(null);
+            assertTrue(close.get(5, TimeUnit.SECONDS));
+            try (Channel allocated = allocation.get(5, TimeUnit.SECONDS)) {
+                assertTrue(allocated.isOpen());
+            }
+        } finally {
+            finishClose.complete(null);
+            executor.shutdownNow();
+        }
     }
 
     @Test

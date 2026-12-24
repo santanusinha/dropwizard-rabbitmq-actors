@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 @Slf4j
@@ -42,13 +43,16 @@ public class UnmanagedConsumer<Message> {
     private final RetryStrategy retryStrategy;
     private final ExceptionHandler exceptionHandler;
     private final RMQObserver observer;
-    private final ConsumerChannelRecovery channelRecovery;
-    private final List<Handler<Message>> handlers = new CopyOnWriteArrayList<>();
+    private final ConsumerChannelRecovery<ConsumerRun<Message>> channelRecovery;
     private final AtomicInteger consumerIndex = new AtomicInteger(1);
     private final Object retryLifecycle = new Object();
     // Each start on this instance gets a fresh token; stop clears it. Comparing identities rejects callbacks
     // and delayed replacements from a previous run even after a new run is active.
-    private volatile Object activeRun;
+    private final AtomicReference<ConsumerRun<Message>> activeRun = new AtomicReference<>();
+
+    private static final class ConsumerRun<M> {
+        private final List<Handler<M>> handlers = new CopyOnWriteArrayList<>();
+    }
 
     public UnmanagedConsumer(final String queueName,
                              final int prefetchCount,
@@ -79,42 +83,57 @@ public class UnmanagedConsumer<Message> {
         this.retryStrategy = retryStrategy;
         this.exceptionHandler = exceptionHandler;
         this.observer = connection.getRootObserver();
-        this.channelRecovery = new ConsumerChannelRecovery(connection, run -> activeRun == run, this::subscribe);
+        // Recovery checks the current token when its queued work runs, rather than capturing the running state here.
+        this.channelRecovery = new ConsumerChannelRecovery<>(connection, run -> activeRun.get() == run, this::subscribe);
     }
 
     public void start() throws Exception {
-        final Object run = new Object();
-        // Set the token before retry initialization so stop() can invalidate a start still in progress.
-        activeRun = run;
+        final ConsumerRun<Message> run = new ConsumerRun<>();
+        // Claim the run before retry initialization so stop() can invalidate it. A repeated start leaves it alone.
+        if (!activeRun.compareAndSet(null, run)) {
+            return;
+        }
         try {
             synchronized (retryLifecycle) {
-                if (activeRun != run) {
+                // stop() may have invalidated this run while startup was waiting for the lock.
+                if (activeRun.get() != run) {
                     return;
                 }
                 retryStrategy.start();
             }
-            for (int i = 1; i <= concurrency && activeRun == run; i++) {
+            // If shutdown or a restart interrupted the previous subscription, don't open another channel for this run.
+            for (int i = 1; i <= concurrency && activeRun.get() == run; i++) {
                 final String queue = isSharded ? NamingUtils.getShardedQueueName(queueName, i % shardCount) : queueName;
                 subscribeInitialChannel(queue, run);
             }
         } catch (Exception e) {
-            if (activeRun == run) {
-                stop();
+            // Roll back subscriptions started by this failed run only if it is still current.
+            if (activeRun.compareAndSet(run, null)) {
+                stopRun(run);
             }
             throw e;
         }
     }
 
     public void stop() {
-        // Set before closing anything: closing a consumer channel fires its shutdown listener, which must not
-        // subscribe again.
-        final Object stoppedRun = activeRun;
-        activeRun = null;
-        channelRecovery.cancelForRun(stoppedRun);
-        handlers.forEach(this::stopHandler);
+        // Invalidate it before closing channels, since their shutdown listeners can otherwise subscribe again.
+        final ConsumerRun<Message> run = activeRun.getAndSet(null);
+        if (run != null) {
+            stopRun(run);
+        }
+    }
+
+    private void stopRun(final ConsumerRun<Message> run) {
+        channelRecovery.cancelForRun(run);
+        run.handlers.forEach(handler -> {
+            if (run.handlers.remove(handler)) {
+                closeSubscription(handler, true);
+            }
+        });
         try {
             synchronized (retryLifecycle) {
-                if (activeRun == null) {
+                // A new run may have started while we were closing channels. Don't stop its retry strategy.
+                if (activeRun.get() == null) {
                     retryStrategy.stop();
                 }
             }
@@ -123,26 +142,27 @@ public class UnmanagedConsumer<Message> {
         }
     }
 
-    private void stopHandler(final Handler<Message> handler) {
+    private void closeSubscription(final Handler<Message> handler, final boolean drain) {
+        final Channel channel = handler.getChannel();
         try {
-            final Channel channel = handler.getChannel();
             if (channel.isOpen()) {
                 channel.basicCancel(handler.getTag());
-                log.info("Waiting for handler to complete processing the current message..");
-                handler.awaitCompletion();
-                channel.close();
-                log.info("Consumer channel closed for queue [{}]", queueName);
-            } else {
-                // A disconnected channel may still be restored. Drop its subscription before retiring it.
-                forgetConsumer(channel, handler.getTag());
-                connection.retireChannel(channel);
-                log.warn("Consumer channel already closed for queue [{}]", queueName);
+                if (drain) {
+                    log.info("Waiting for handler to complete processing the current message..");
+                    handler.awaitCompletion();
+                }
+                if (connection.closeChannelIfOpen(channel)) {
+                    log.info("Consumer channel closed for queue [{}]", queueName);
+                    return;
+                }
             }
         } catch (final Exception e) {
             log.error("Error closing consumer channel [{}] for queue [{}]", handler.getTag(), queueName, e);
-        } finally {
-            handlers.remove(handler);
         }
+        // Cancellation can fail after a disconnect. The handler is no longer tracked, so retire the channel
+        // here even if RabbitMQ only reopens it during recovery.
+        forgetConsumer(channel, handler.getTag());
+        connection.retireChannel(channel);
     }
 
     private String getConsumerTag(int consumerIndex) {
@@ -153,7 +173,8 @@ public class UnmanagedConsumer<Message> {
                 .orElse(StringUtils.EMPTY);
     }
 
-    private void subscribeInitialChannel(final String subscriptionQueue, final Object run) throws IOException {
+    private void subscribeInitialChannel(final String subscriptionQueue, final ConsumerRun<Message> run)
+            throws IOException {
         final Channel channel = connection.newChannel();
         try {
             subscribe(subscriptionQueue, run, channel);
@@ -166,32 +187,34 @@ public class UnmanagedConsumer<Message> {
             throw e;
         }
     }
-    private void subscribe(final String queueName, final Object run, final Channel consumeChannel) throws IOException {
+    private void subscribe(final String queueName, final ConsumerRun<Message> run, final Channel consumeChannel)
+            throws IOException {
         if (consumeChannel == null) {
             throw new IOException("No RabbitMQ channel available for queue " + queueName);
         }
-        if (activeRun != run) {
-            // The run ended while acquiring the channel. stop() cannot see it yet, and RabbitMQ could recover it idle.
+        // If stop() ran while we were acquiring this channel, it missed it because no handler was registered yet.
+        // Retire it here so it won't stay open without a consumer, even if RabbitMQ recovers it later.
+        if (activeRun.get() != run) {
             connection.retireChannel(consumeChannel);
             return;
         }
         final Handler<Message> handler = new Handler<>(consumeChannel, mapper, clazz, prefetchCount, errorCheckFunction,
                 retryStrategy, exceptionHandler, handlerFunction, expiredMessageHandlingFunction, observer, queueName);
-        if (activeRun != run) {
-            // Handler setup calls basicQos(); the run may have ended while waiting for the broker.
-            // Retire this channel before basicConsume() because the handler still is not tracked by stop().
+        // Handler setup calls basicQos(). If the run ended while waiting for the broker, retire the channel here;
+        // the handler still isn't registered for stop() to clean up.
+        if (activeRun.get() != run) {
             connection.retireChannel(consumeChannel);
             return;
         }
-        final String tag = consumeChannel.basicConsume(queueName, false, getConsumerTag(consumerIndex.getAndIncrement()),
-                handler);
+        final String tag = consumeChannel.basicConsume(queueName, false, getConsumerTag(consumerIndex.getAndIncrement()), handler);
         handler.setTag(tag);
-        handlers.add(handler);
-        if (activeRun != run) {
-            // stop() ran while this channel was being created and did not see it: cancel it here.
-            log.info("Consumer for queue {} started while stopping; cancelling it", queueName);
-            handlers.remove(handler);
-            closeQuietly(consumeChannel, tag);
+        run.handlers.add(handler);
+        // If basicConsume() succeeded after the run ended, stop() may have missed it. Cancel that subscription here.
+        if (activeRun.get() != run) {
+            if (run.handlers.remove(handler)) {
+                log.info("Consumer for queue {} started while stopping; cancelling it", queueName);
+                closeSubscription(handler, false);
+            }
             return;
         }
         // Register after basicConsume succeeds: setup failures must not trigger an endless replacement loop.
@@ -199,9 +222,10 @@ public class UnmanagedConsumer<Message> {
         consumeChannel.addShutdownListener(new ShutdownListener() {
             @Override
             public void shutdownCompleted(final ShutdownSignalException cause) {
+                // Only a listener from the current run may replace its subscription.
                 // RabbitMQ restores subscriptions after a connection loss. For a channel-only close, the
                 // application-initiated flag cannot distinguish a callback failure from an intentional close.
-                if (activeRun == run && !cause.isHardError() && handlers.remove(handler)) {
+                if (activeRun.get() == run && !cause.isHardError() && run.handlers.remove(handler)) {
                     // Closing this wrapper could unregister a different channel now using its number.
                     forgetConsumer(consumeChannel, tag);
                     consumeChannel.removeShutdownListener(this);
@@ -216,20 +240,6 @@ public class UnmanagedConsumer<Message> {
     private static void forgetConsumer(final Channel channel, final String tag) {
         if (channel instanceof AutorecoveringChannel recoverable) {
             recoverable.deleteRecordedConsumer(tag);
-        }
-    }
-
-    private void closeQuietly(final Channel channel, final String tag) {
-        try {
-            if (channel.isOpen()) {
-                channel.basicCancel(tag);
-                channel.close();
-            } else {
-                forgetConsumer(channel, tag);
-                connection.retireChannel(channel);
-            }
-        } catch (Exception e) {
-            log.warn("Error closing consumer channel {}", tag, e);
         }
     }
 

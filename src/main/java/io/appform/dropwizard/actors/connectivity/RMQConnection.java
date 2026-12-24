@@ -47,6 +47,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeoutException;
 import javax.net.ssl.SSLContext;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
@@ -260,6 +261,17 @@ public class RMQConnection implements Managed {
     public Channel newChannel() throws IOException {
         synchronized (channelLifecycle) {
             return connection.createChannel();
+        }
+    }
+
+    /** Close a live channel without allowing allocation to reuse its number before client cleanup completes. */
+    public boolean closeChannelIfOpen(final Channel channel) throws IOException, TimeoutException {
+        synchronized (channelLifecycle) {
+            if (!channel.isOpen()) {
+                return false;
+            }
+            channel.close();
+            return true;
         }
     }
 

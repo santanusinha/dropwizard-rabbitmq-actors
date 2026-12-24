@@ -2,6 +2,7 @@ package io.appform.dropwizard.actors.base;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -31,6 +32,7 @@ import io.appform.dropwizard.actors.observers.TerminalRMQObserver;
 import io.appform.dropwizard.actors.retry.RetryStrategy;
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -56,6 +58,14 @@ class UnmanagedConsumerChannelRecoveryTest {
         when(connection.getRootObserver()).thenReturn(new TerminalRMQObserver());
         when(connection.newChannel()).thenAnswer(invocation -> newChannel());
         when(connection.replaceChannel(any())).thenAnswer(invocation -> connection.newChannel());
+        when(connection.closeChannelIfOpen(any())).thenAnswer(invocation -> {
+            final Channel channel = invocation.getArgument(0);
+            if (!channel.isOpen()) {
+                return false;
+            }
+            channel.close();
+            return true;
+        });
     }
 
     private Channel newChannel() throws Exception {
@@ -116,6 +126,77 @@ class UnmanagedConsumerChannelRecoveryTest {
 
         verify(retryStrategy).stop();
         verify(connection, never()).newChannel();
+    }
+
+    @Test
+    void stopOfOldRunLeavesRestartedHandlersOpen() throws Exception {
+        final UnmanagedConsumer<String> consumer = startedConsumer(1);
+        final Channel oldChannel = channels.get(0);
+        doThrow(new IOException("connection unavailable")).when(connection).replaceChannel(oldChannel);
+        final CompletableFuture<Void> cancelling = new CompletableFuture<>();
+        final CompletableFuture<Void> resumeStop = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            cancelling.complete(null);
+            resumeStop.get(5, TimeUnit.SECONDS);
+            return null;
+        }).when(connection).retireChannel(oldChannel);
+
+        fire(listeners.get(0), true, false);
+        // Let the first failure queue a retry before stopping, but stop before the retry is due.
+        verify(connection, after(300).times(1)).replaceChannel(oldChannel);
+        final CompletableFuture<Void> stopping = CompletableFuture.runAsync(consumer::stop);
+        try {
+            cancelling.get(5, TimeUnit.SECONDS);
+            assertFalse(stopping.isDone());
+            consumer.start();
+        } finally {
+            resumeStop.complete(null);
+        }
+        stopping.get(5, TimeUnit.SECONDS);
+
+        final Channel restartedChannel = channels.get(1);
+        verify(restartedChannel).basicConsume(eq("q"), anyBoolean(), anyString(), any(Consumer.class));
+        verify(restartedChannel, never()).basicCancel(anyString());
+        verify(connection, never()).closeChannelIfOpen(restartedChannel);
+        verify(retryStrategy, never()).stop();
+        consumer.stop();
+    }
+
+    @Test
+    void failedStartupDoesNotRollBackANewerRun() throws Exception {
+        final UnmanagedConsumer<String> consumer = consumer(1);
+        final Channel failed = mock(Channel.class);
+        doReturn(failed).doAnswer(invocation -> newChannel()).when(connection).newChannel();
+        doAnswer(invocation -> {
+            consumer.stop();
+            consumer.start();
+            throw new IOException("old subscription failed");
+        }).when(failed).basicConsume(anyString(), anyBoolean(), anyString(), any(Consumer.class));
+
+        assertThrows(IOException.class, consumer::start);
+
+        final Channel restartedChannel = channels.get(0);
+        verify(connection).retireChannel(failed);
+        verify(restartedChannel).basicConsume(eq("q"), anyBoolean(), anyString(), any(Consumer.class));
+        verify(connection, never()).closeChannelIfOpen(restartedChannel);
+        consumer.stop();
+    }
+
+    @Test
+    void stopRetiresChannelWhenConnectionDropsDuringBasicCancel() throws Exception {
+        final UnmanagedConsumer<String> consumer = startedConsumer(1);
+        final AutorecoveringChannel channel = (AutorecoveringChannel) channels.get(0);
+        doAnswer(invocation -> {
+            when(channel.isOpen()).thenReturn(false);
+            throw new IOException("connection lost during basicCancel");
+        }).when(channel).basicCancel("tag-0");
+
+        consumer.stop();
+
+        verify(channel).basicCancel("tag-0");
+        verify(channel).deleteRecordedConsumer("tag-0");
+        verify(connection).retireChannel(channel);
+        verify(connection, never()).closeChannelIfOpen(channel);
     }
 
     @Test
