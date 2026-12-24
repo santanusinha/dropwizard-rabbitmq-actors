@@ -4,7 +4,10 @@ import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -19,15 +22,19 @@ import io.appform.dropwizard.actors.actor.ConsumerConfig;
 import io.appform.dropwizard.actors.actor.MessageHandlingFunction;
 import io.appform.dropwizard.actors.actor.UnmanagedBaseActor;
 import io.appform.dropwizard.actors.base.RandomShardIdCalculator;
+import io.appform.dropwizard.actors.base.UnmanagedConsumer;
 import io.appform.dropwizard.actors.base.utils.NamingUtils;
 import io.appform.dropwizard.actors.connectivity.RMQConnection;
 import io.appform.dropwizard.actors.connectivity.strategy.DefaultConnectionStrategy;
 import io.appform.dropwizard.actors.exceptionhandler.ExceptionHandlingFactory;
+import io.appform.dropwizard.actors.exceptionhandler.handlers.MessageSidelineHandler;
 import io.appform.dropwizard.actors.junit.extension.RabbitMQExtension;
 import io.appform.dropwizard.actors.observers.TerminalRMQObserver;
-import io.appform.dropwizard.actors.retry.async.TtlRequeueRetryScheduler;
+import io.appform.dropwizard.actors.retry.RetryStrategy;
 import io.appform.dropwizard.actors.retry.RetryStrategyFactory;
 import io.appform.dropwizard.actors.retry.WaitMode;
+import io.appform.dropwizard.actors.retry.async.RetrySchedulingException;
+import io.appform.dropwizard.actors.retry.async.TtlRequeueRetryScheduler;
 import io.appform.dropwizard.actors.retry.config.CountLimitedFixedWaitRetryConfig;
 import io.appform.dropwizard.actors.utils.RMQTestUtils;
 import io.dropwizard.testing.junit5.DropwizardAppExtension;
@@ -42,6 +49,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -212,7 +220,7 @@ class AsyncRetryConsumerLifecycleTest {
         final String queue = NamingUtils.queueName(PREFIX, name);
         final AtomicInteger attempts = new AtomicInteger();
         final AtomicInteger redeliveries = new AtomicInteger();
-        final AtomicBoolean replacementFailed = new AtomicBoolean();
+        final CompletableFuture<Void> replacementFailed = new CompletableFuture<>();
         final UnmanagedBaseActor<TestMessage> actor = startActor(name, exchange, 1, 4_000, (message, metadata) -> {
             if (attempts.incrementAndGet() == 1) {
                 throw new IllegalStateException("schedule a retry");
@@ -230,25 +238,12 @@ class AsyncRetryConsumerLifecycleTest {
                 channel.queueUnbind(delayQueue, delayQueue, "");
             }
             if (disconnectDuringReplacement) {
-                final AtomicBoolean disconnect = new AtomicBoolean(true);
-                doAnswer(invocation -> {
-                    if (disconnect.getAndSet(false)) {
-                        closeConnectionsNamed(CONNECTION_NAME);
-                        await().atMost(2, TimeUnit.SECONDS).until(() -> !connection.channel().isOpen());
-                        try {
-                            return invocation.callRealMethod();
-                        } catch (IOException | ShutdownSignalException e) {
-                            replacementFailed.set(true);
-                            throw e;
-                        }
-                    }
-                    return invocation.callRealMethod();
-                }).when(connection).replaceChannel(any(Channel.class));
+                disconnectDuringNextReplacement(replacementFailed);
             }
             actor.publish(new TestMessage("m1"));
             await().atMost(20, TimeUnit.SECONDS)
                     .until(() -> redeliveries.get() == 1 && consumers(queue) == 1);
-            assertEquals(disconnectDuringReplacement, replacementFailed.get());
+            assertEquals(disconnectDuringReplacement, replacementFailed.isDone());
 
             // The old consumer must not be resurrected during subsequent automatic connection recovery.
             closeConnectionsNamed(CONNECTION_NAME);
@@ -258,6 +253,56 @@ class AsyncRetryConsumerLifecycleTest {
         } finally {
             actor.stop();
         }
+    }
+
+    @Test
+    void stopDuringReplacementOutageRetiresTheRecoveredChannel() throws Exception {
+        final String queue = "lc-stop-pending-channel";
+        final int baselineChannels = openChannels(CONNECTION_NAME);
+        final RetryStrategy retry = mock(RetryStrategy.class);
+        doThrow(new RetrySchedulingException("retry handoff failed", null)).when(retry)
+                .execute(any(), eq(queue), any(), any());
+        final UnmanagedConsumer<TestMessage> consumer = new UnmanagedConsumer<>(queue, 1, 1, false, 0, null,
+                connection, mapper, retry, new MessageSidelineHandler(null), TestMessage.class,
+                (message, metadata) -> true, (message, metadata) -> true, error -> false);
+
+        try (Channel publisher = admin.createChannel()) {
+            publisher.queueDeclare(queue, false, false, false, null);
+            consumer.start();
+            try {
+                final CompletableFuture<Void> replacementFailed = new CompletableFuture<>();
+                disconnectDuringNextReplacement(replacementFailed);
+                publisher.basicPublish("", queue, null, mapper.writeValueAsBytes(new TestMessage("m1")));
+                replacementFailed.get(10, TimeUnit.SECONDS);
+
+                await().pollDelay(200, TimeUnit.MILLISECONDS).atMost(2, TimeUnit.SECONDS)
+                        .until(() -> !connection.channel().isOpen());
+                consumer.stop();
+
+                await().atMost(10, TimeUnit.SECONDS).until(() -> connection.channel().isOpen());
+                await().during(2, TimeUnit.SECONDS).atMost(10, TimeUnit.SECONDS).until(() ->
+                        consumers(queue) == 0 && messages(queue) == 1 && openChannels(CONNECTION_NAME) == baselineChannels);
+            } finally {
+                consumer.stop();
+            }
+        }
+    }
+
+    private void disconnectDuringNextReplacement(final CompletableFuture<Void> replacementFailed) throws IOException {
+        final AtomicBoolean disconnect = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            if (disconnect.getAndSet(false)) {
+                closeConnectionsNamed(CONNECTION_NAME);
+                await().atMost(2, TimeUnit.SECONDS).until(() -> !connection.channel().isOpen());
+                try {
+                    return invocation.callRealMethod();
+                } catch (IOException | ShutdownSignalException e) {
+                    replacementFailed.complete(null);
+                    throw e;
+                }
+            }
+            return invocation.callRealMethod();
+        }).when(connection).replaceChannel(any(Channel.class));
     }
 
     @Test
@@ -271,6 +316,7 @@ class AsyncRetryConsumerLifecycleTest {
             assertEquals(number, live.getChannelNumber());
             assertNotEquals(number, replacement.getChannelNumber());
 
+            connection.retireChannel(retired);
             closeConnectionsNamed(CONNECTION_NAME);
 
             await().pollDelay(4, TimeUnit.SECONDS).atMost(15, TimeUnit.SECONDS)

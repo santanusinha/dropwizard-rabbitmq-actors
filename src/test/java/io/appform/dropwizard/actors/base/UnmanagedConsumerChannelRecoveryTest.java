@@ -245,7 +245,7 @@ class UnmanagedConsumerChannelRecoveryTest {
 
         fire(listeners.get(0), true, false);
 
-        verify(late, timeout(RECREATION_WAIT_MS)).abort();
+        verify(connection, timeout(RECREATION_WAIT_MS)).retireChannel(late);
         verify(late, never()).basicConsume(anyString(), anyBoolean(), anyString(), any(Consumer.class));
     }
 

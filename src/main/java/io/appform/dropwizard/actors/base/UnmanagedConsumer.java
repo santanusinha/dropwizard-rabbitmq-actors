@@ -19,7 +19,9 @@ import org.apache.commons.lang3.StringUtils;
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -49,10 +51,14 @@ public class UnmanagedConsumer<Message> {
     private final ExceptionHandler exceptionHandler;
     private final RMQObserver observer;
     private final List<Handler<Message>> handlers = new CopyOnWriteArrayList<>();
+    private final Set<PendingReplacement> pendingReplacements = ConcurrentHashMap.newKeySet();
     private final AtomicInteger consumerIndex = new AtomicInteger(1);
     private final Object retryLifecycle = new Object();
     // A pending replacement belongs to one start/stop cycle and must not subscribe after a restart.
     private volatile Object activeRun;
+
+    private record PendingReplacement(String queue, Object run, Channel channel) {
+    }
 
     public UnmanagedConsumer(final String queueName,
                              final int prefetchCount,
@@ -110,7 +116,13 @@ public class UnmanagedConsumer<Message> {
     public void stop() {
         // Set before closing anything: closing a consumer channel fires its shutdown listener, which must not
         // subscribe again.
+        final Object stoppedRun = activeRun;
         activeRun = null;
+        for (final PendingReplacement pending : pendingReplacements) {
+            if (pending.run() == stoppedRun) {
+                cancelReplacement(pending);
+            }
+        }
         handlers.forEach(handler -> {
             try {
                 final Channel channel = handler.getChannel();
@@ -123,6 +135,7 @@ public class UnmanagedConsumer<Message> {
                     log.info("Consumer channel closed for queue [{}]", queueName);
                 } else {
                     forgetConsumer(channel, handler.getTag());
+                    connection.retireChannel(channel);
                     log.warn("Consumer channel already closed for queue [{}]", queueName);
                 }
             } catch (final Exception e) {
@@ -151,34 +164,56 @@ public class UnmanagedConsumer<Message> {
                 .orElse(StringUtils.EMPTY);
     }
 
-    private void replaceChannel(final String queueName, final Object run, final Channel previous,
-                                final long delayLimitMs) {
-        if (activeRun != run) {
+    private void scheduleReplacement(final PendingReplacement pending, final long delayMs, final long delayLimitMs) {
+        pendingReplacements.add(pending);
+        if (activeRun != pending.run()) {
+            cancelReplacement(pending);
             return;
         }
-        Channel channel = previous;
+        CompletableFuture.runAsync(() -> replaceChannel(pending, delayLimitMs),
+                CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS));
+    }
+
+    private void cancelReplacement(final PendingReplacement pending) {
+        if (pendingReplacements.remove(pending)) {
+            connection.retireChannel(pending.channel());
+        }
+    }
+
+    private void replaceChannel(final PendingReplacement pending, final long delayLimitMs) {
+        // A running attempt owns the channel until it subscribes, retires it, or queues another attempt.
+        if (!pendingReplacements.remove(pending)) {
+            return;
+        }
+        final Object run = pending.run();
+        final String queueName = pending.queue();
+        Channel channel = pending.channel();
+        if (activeRun != run) {
+            connection.retireChannel(channel);
+            return;
+        }
         try {
-            final Channel replacement = connection.replaceChannel(previous);
+            final Channel replacement = connection.replaceChannel(channel);
             if (replacement != null) {
                 channel = replacement;
             }
             subscribe(queueName, run, replacement);
         } catch (Exception e) {
             if (activeRun != run) {
+                connection.retireChannel(channel);
                 return;
             }
             final ShutdownSignalException signal = shutdownSignal(e);
             final boolean retryable = signal == null ? e instanceof IOException : signal.isHardError();
             if (!retryable) {
+                connection.retireChannel(channel);
                 log.error("Error replacing consumer channel for queue {}; stopping replacement attempts", queueName, e);
                 return;
             }
             final long delayMs = ThreadLocalRandom.current().nextLong(delayLimitMs / 2, delayLimitMs + 1);
             final long nextLimitMs = Math.min(delayLimitMs * 2, MAX_REPLACEMENT_DELAY_MS);
-            final Channel retryChannel = channel;
             log.warn("Could not replace consumer channel for queue {}; retrying in {} ms", queueName, delayMs, e);
-            CompletableFuture.runAsync(() -> replaceChannel(queueName, run, retryChannel, nextLimitMs),
-                    CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS));
+            scheduleReplacement(new PendingReplacement(queueName, run, channel), delayMs, nextLimitMs);
         }
     }
 
@@ -196,7 +231,7 @@ public class UnmanagedConsumer<Message> {
             throw new IOException("No RabbitMQ channel available for queue " + queueName);
         }
         if (activeRun != run) {
-            abortQuietly(consumeChannel);
+            connection.retireChannel(consumeChannel);
             return;
         }
         final Handler<Message> handler;
@@ -206,7 +241,7 @@ public class UnmanagedConsumer<Message> {
                     retryStrategy, exceptionHandler, handlerFunction, expiredMessageHandlingFunction, observer,
                     queueName);
             if (activeRun != run) {
-                abortQuietly(consumeChannel);
+                connection.retireChannel(consumeChannel);
                 return;
             }
             tag = consumeChannel.basicConsume(queueName, false, getConsumerTag(consumerIndex.getAndIncrement()),
@@ -234,8 +269,8 @@ public class UnmanagedConsumer<Message> {
                     forgetConsumer(consumeChannel, tag);
                     consumeChannel.removeShutdownListener(this);
                     log.warn("Replacing a closed consumer channel for queue {}", queueName, cause);
-                    CompletableFuture.runAsync(() -> replaceChannel(queueName, run, consumeChannel,
-                            INITIAL_REPLACEMENT_DELAY_MS));
+                    scheduleReplacement(new PendingReplacement(queueName, run, consumeChannel), 0,
+                            INITIAL_REPLACEMENT_DELAY_MS);
                 }
             }
         });
@@ -258,13 +293,14 @@ public class UnmanagedConsumer<Message> {
         }
     }
 
-    private static void closeQuietly(final Channel channel, final String tag) {
+    private void closeQuietly(final Channel channel, final String tag) {
         try {
             if (channel.isOpen()) {
                 channel.basicCancel(tag);
                 channel.close();
             } else {
                 forgetConsumer(channel, tag);
+                connection.retireChannel(channel);
             }
         } catch (Exception e) {
             log.warn("Error closing consumer channel {}", tag, e);
