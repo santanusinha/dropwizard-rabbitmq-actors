@@ -184,7 +184,8 @@ class UnmanagedConsumerChannelRecoveryTest {
 
         assertThrows(IOException.class, () -> consumer(1).start());
 
-        verify(channel).abort();
+        verify(connection).retireChannel(channel);
+        verify(channel, never()).abort();
         verify(channel, never()).addShutdownListener(any());
         verify(connection, times(1)).newChannel();
     }

@@ -103,7 +103,15 @@ public class UnmanagedConsumer<Message> {
             }
             for (int i = 1; i <= concurrency && activeRun == run; i++) {
                 final String queue = isSharded ? NamingUtils.getShardedQueueName(queueName, i % shardCount) : queueName;
-                subscribe(queue, run, connection.newChannel());
+                final Channel channel = connection.newChannel();
+                try {
+                    subscribe(queue, run, channel);
+                } catch (Exception e) {
+                    if (channel != null) {
+                        connection.retireChannel(channel);
+                    }
+                    throw e;
+                }
             }
         } catch (Exception e) {
             if (activeRun == run) {
@@ -187,18 +195,16 @@ public class UnmanagedConsumer<Message> {
         }
         final Object run = pending.run();
         final String queueName = pending.queue();
-        Channel channel = pending.channel();
         if (activeRun != run) {
-            connection.retireChannel(channel);
+            connection.retireChannel(pending.channel());
             return;
         }
+        Channel replacement = null;
         try {
-            final Channel replacement = connection.replaceChannel(channel);
-            if (replacement != null) {
-                channel = replacement;
-            }
+            replacement = connection.replaceChannel(pending.channel());
             subscribe(queueName, run, replacement);
         } catch (Exception e) {
+            final Channel channel = replacement == null ? pending.channel() : replacement;
             if (activeRun != run) {
                 connection.retireChannel(channel);
                 return;
@@ -209,6 +215,11 @@ public class UnmanagedConsumer<Message> {
                 connection.retireChannel(channel);
                 log.error("Error replacing consumer channel for queue {}; stopping replacement attempts", queueName, e);
                 return;
+            }
+            if (replacement != null) {
+                // Discard an open channel after an unsuccessful subscription, but keep a closed wrapper
+                // eligible for reuse if the connection recovers it before the next attempt.
+                abortQuietly(replacement);
             }
             final long delayMs = ThreadLocalRandom.current().nextLong(delayLimitMs / 2, delayLimitMs + 1);
             final long nextLimitMs = Math.min(delayLimitMs * 2, MAX_REPLACEMENT_DELAY_MS);
@@ -234,22 +245,14 @@ public class UnmanagedConsumer<Message> {
             connection.retireChannel(consumeChannel);
             return;
         }
-        final Handler<Message> handler;
-        final String tag;
-        try {
-            handler = new Handler<>(consumeChannel, mapper, clazz, prefetchCount, errorCheckFunction,
-                    retryStrategy, exceptionHandler, handlerFunction, expiredMessageHandlingFunction, observer,
-                    queueName);
-            if (activeRun != run) {
-                connection.retireChannel(consumeChannel);
-                return;
-            }
-            tag = consumeChannel.basicConsume(queueName, false, getConsumerTag(consumerIndex.getAndIncrement()),
-                    handler);
-        } catch (Exception e) {
-            abortQuietly(consumeChannel);
-            throw e;
+        final Handler<Message> handler = new Handler<>(consumeChannel, mapper, clazz, prefetchCount, errorCheckFunction,
+                retryStrategy, exceptionHandler, handlerFunction, expiredMessageHandlingFunction, observer, queueName);
+        if (activeRun != run) {
+            connection.retireChannel(consumeChannel);
+            return;
         }
+        final String tag = consumeChannel.basicConsume(queueName, false, getConsumerTag(consumerIndex.getAndIncrement()),
+                handler);
         handler.setTag(tag);
         handlers.add(handler);
         if (activeRun != run) {

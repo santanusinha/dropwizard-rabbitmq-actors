@@ -3,6 +3,7 @@ package io.appform.dropwizard.actors.connectivity.actor;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -36,6 +37,7 @@ import io.appform.dropwizard.actors.retry.WaitMode;
 import io.appform.dropwizard.actors.retry.async.RetrySchedulingException;
 import io.appform.dropwizard.actors.retry.async.TtlRequeueRetryScheduler;
 import io.appform.dropwizard.actors.retry.config.CountLimitedFixedWaitRetryConfig;
+import io.appform.dropwizard.actors.retry.impl.NoRetryStrategy;
 import io.appform.dropwizard.actors.utils.RMQTestUtils;
 import io.dropwizard.testing.junit5.DropwizardAppExtension;
 import io.dropwizard.util.Duration;
@@ -256,15 +258,27 @@ class AsyncRetryConsumerLifecycleTest {
     }
 
     @Test
+    void rejectedInitialSubscriptionDoesNotLeaveAChannelAfterReconnect() throws Exception {
+        final int baselineChannels = openChannels(CONNECTION_NAME);
+        final UnmanagedConsumer<TestMessage> consumer = unmanagedConsumer("lc-missing-queue", new NoRetryStrategy());
+
+        assertThrows(IOException.class, consumer::start);
+        closeConnectionsNamed(CONNECTION_NAME);
+
+        await().atMost(2, TimeUnit.SECONDS).until(() -> !connection.channel().isOpen());
+        await().atMost(10, TimeUnit.SECONDS).until(() -> connection.channel().isOpen());
+        await().during(2, TimeUnit.SECONDS).atMost(10, TimeUnit.SECONDS)
+                .until(() -> openChannels(CONNECTION_NAME) == baselineChannels);
+    }
+
+    @Test
     void stopDuringReplacementOutageRetiresTheRecoveredChannel() throws Exception {
         final String queue = "lc-stop-pending-channel";
         final int baselineChannels = openChannels(CONNECTION_NAME);
         final RetryStrategy retry = mock(RetryStrategy.class);
         doThrow(new RetrySchedulingException("retry handoff failed", null)).when(retry)
                 .execute(any(), eq(queue), any(), any());
-        final UnmanagedConsumer<TestMessage> consumer = new UnmanagedConsumer<>(queue, 1, 1, false, 0, null,
-                connection, mapper, retry, new MessageSidelineHandler(null), TestMessage.class,
-                (message, metadata) -> true, (message, metadata) -> true, error -> false);
+        final UnmanagedConsumer<TestMessage> consumer = unmanagedConsumer(queue, retry);
 
         try (Channel publisher = admin.createChannel()) {
             publisher.queueDeclare(queue, false, false, false, null);
@@ -286,6 +300,12 @@ class AsyncRetryConsumerLifecycleTest {
                 consumer.stop();
             }
         }
+    }
+
+    private UnmanagedConsumer<TestMessage> unmanagedConsumer(final String queue, final RetryStrategy retry) {
+        return new UnmanagedConsumer<>(queue, 1, 1, false, 0, null, connection, mapper, retry,
+                new MessageSidelineHandler(null), TestMessage.class, (message, metadata) -> true,
+                (message, metadata) -> true, error -> false);
     }
 
     private void disconnectDuringNextReplacement(final CompletableFuture<Void> replacementFailed) throws IOException {
