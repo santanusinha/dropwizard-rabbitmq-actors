@@ -266,6 +266,7 @@ public class RMQConnection implements Managed {
     /** Reuse a recovered channel, or supersede its recovery entry by reopening the same number. */
     public Channel replaceChannel(final Channel previous) throws IOException {
         synchronized (channelLifecycle) {
+            // An open connection does not mean its queues and bindings have finished recovering.
             if (recovering || !connection.isOpen()) {
                 throw new IOException("RabbitMQ connection is not ready for a replacement channel: " + name);
             }

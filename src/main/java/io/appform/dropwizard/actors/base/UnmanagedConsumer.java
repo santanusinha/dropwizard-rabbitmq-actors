@@ -54,7 +54,8 @@ public class UnmanagedConsumer<Message> {
     private final Set<PendingReplacement> pendingReplacements = ConcurrentHashMap.newKeySet();
     private final AtomicInteger consumerIndex = new AtomicInteger(1);
     private final Object retryLifecycle = new Object();
-    // A pending replacement belongs to one start/stop cycle and must not subscribe after a restart.
+    // Each start on this instance gets a fresh token; stop clears it. Comparing identities rejects callbacks
+    // and delayed replacements from a previous run even after a new run is active.
     private volatile Object activeRun;
 
     private record PendingReplacement(String queue, Object run, Channel channel) {
@@ -93,6 +94,7 @@ public class UnmanagedConsumer<Message> {
 
     public void start() throws Exception {
         final Object run = new Object();
+        // Set the token before retry initialization so stop() can invalidate a start still in progress.
         activeRun = run;
         try {
             synchronized (retryLifecycle) {
@@ -134,6 +136,7 @@ public class UnmanagedConsumer<Message> {
                     channel.close();
                     log.info("Consumer channel closed for queue [{}]", queueName);
                 } else {
+                    // A disconnected channel may still be restored. Drop its subscription before retiring it.
                     forgetConsumer(channel, handler.getTag());
                     connection.retireChannel(channel);
                     log.warn("Consumer channel already closed for queue [{}]", queueName);
@@ -166,6 +169,7 @@ public class UnmanagedConsumer<Message> {
 
     private void scheduleReplacement(final PendingReplacement pending, final long delayMs, final long delayLimitMs) {
         pendingReplacements.add(pending);
+        // stop() may have swept the pending set before this entry was added. If so, cancel it here.
         if (activeRun != pending.run()) {
             cancelReplacement(pending);
             return;
@@ -181,7 +185,7 @@ public class UnmanagedConsumer<Message> {
     }
 
     private void replaceChannel(final PendingReplacement pending, final long delayLimitMs) {
-        // A running attempt owns the channel until it subscribes, retires it, or queues another attempt.
+        // Only the thread that removes the pending entry can act on it: either stop() cancels it or this attempt runs.
         if (!pendingReplacements.remove(pending)) {
             return;
         }
@@ -202,6 +206,7 @@ public class UnmanagedConsumer<Message> {
                 return;
             }
             final ShutdownSignalException signal = shutdownSignal(e);
+            // A protocol rejection closes just the channel. Retrying it won't fix the broker's rejection.
             final boolean retryable = signal == null ? e instanceof IOException : signal.isHardError();
             if (!retryable) {
                 connection.retireChannel(channel);
@@ -217,6 +222,7 @@ public class UnmanagedConsumer<Message> {
             final long delayMs = ThreadLocalRandom.current().nextLong(delayLimitMs / 2, delayLimitMs + 1);
             final long nextLimitMs = Math.min(delayLimitMs * 2, MAX_REPLACEMENT_DELAY_MS);
             log.warn("Could not replace consumer channel for queue {}; retrying in {} ms", subscriptionQueue, delayMs, e);
+            // With the old subscription removed, connection recovery alone cannot restore this consumer.
             scheduleReplacement(new PendingReplacement(subscriptionQueue, run, channel), delayMs, nextLimitMs);
         }
     }
@@ -236,6 +242,8 @@ public class UnmanagedConsumer<Message> {
             subscribe(subscriptionQueue, run, channel);
         } catch (Exception e) {
             if (channel != null) {
+                // A failed initial subscription has no tracked handler or pending replacement to clean up its channel.
+                // It can still be registered for recovery even if the broker already closed it.
                 connection.retireChannel(channel);
             }
             throw e;
@@ -275,6 +283,8 @@ public class UnmanagedConsumer<Message> {
         consumeChannel.addShutdownListener(new ShutdownListener() {
             @Override
             public void shutdownCompleted(final ShutdownSignalException cause) {
+                // RabbitMQ restores subscriptions after a connection loss. For a channel-only close, the
+                // application-initiated flag cannot distinguish a callback failure from an intentional close.
                 if (activeRun == run && !cause.isHardError() && handlers.remove(handler)) {
                     // Closing this wrapper could unregister a different channel now using its number.
                     forgetConsumer(consumeChannel, tag);
