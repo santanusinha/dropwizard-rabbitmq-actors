@@ -27,7 +27,7 @@ final class ConsumerChannelRecovery {
 
     @FunctionalInterface
     interface Subscription {
-        void subscribe(String queue, Object run, Channel channel) throws Exception;
+        void subscribe(String queue, Object run, Channel channel) throws IOException;
     }
 
     private record PendingReplacement(String queue, Object run, Channel channel) {
@@ -102,9 +102,7 @@ final class ConsumerChannelRecovery {
             return;
         }
         if (replacement != null) {
-            // Discard an open channel after an unsuccessful subscription, but keep a closed wrapper
-            // eligible for reuse if the connection recovers it before the next attempt.
-            abortQuietly(replacement);
+            connection.abortChannelIfOpen(replacement);
         }
         final long delayMs = ThreadLocalRandom.current().nextLong(delayLimitMs / 2, delayLimitMs + 1);
         final long nextLimitMs = Math.min(delayLimitMs * 2, MAX_REPLACEMENT_DELAY_MS);
@@ -121,15 +119,5 @@ final class ConsumerChannelRecovery {
             }
         }
         return failure instanceof IOException;
-    }
-
-    private static void abortQuietly(final Channel channel) {
-        try {
-            if (channel.isOpen()) {
-                channel.abort();
-            }
-        } catch (Exception e) {
-            log.warn("Error discarding a consumer channel", e);
-        }
     }
 }

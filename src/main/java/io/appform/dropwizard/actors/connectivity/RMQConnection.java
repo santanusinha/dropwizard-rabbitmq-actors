@@ -282,7 +282,12 @@ public class RMQConnection implements Managed {
         }
     }
 
-    /** Dispose of an unused channel only while its wrapper owns a live channel. */
+    /** Abort a failed channel if open, leaving a closed wrapper eligible for reuse after recovery. */
+    public void abortChannelIfOpen(final Channel channel) {
+        retireIfOpen(channel, null);
+    }
+
+    /** Dispose of an unused channel if it is open now or if the client restores it later. */
     public void retireChannel(final Channel unused) {
         if (unused instanceof Recoverable recoverable) {
             final RecoveryListener cleanup = new RecoveryListener() {

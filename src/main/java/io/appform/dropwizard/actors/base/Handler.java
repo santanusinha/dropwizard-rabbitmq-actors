@@ -55,7 +55,7 @@ public class Handler<Message> extends DefaultConsumer {
                    final MessageHandlingFunction<Message, Boolean> messageHandlingFunction,
                    final MessageHandlingFunction<Message, Boolean> expiredMessageHandlingFunction,
                    final RMQObserver observer,
-                   final String queueName) throws Exception {
+                   final String queueName) throws IOException {
         super(channel);
         this.mapper = mapper;
         this.clazz = clazz;

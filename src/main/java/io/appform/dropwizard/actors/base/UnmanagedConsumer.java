@@ -153,7 +153,7 @@ public class UnmanagedConsumer<Message> {
                 .orElse(StringUtils.EMPTY);
     }
 
-    private void subscribeInitialChannel(final String subscriptionQueue, final Object run) throws Exception {
+    private void subscribeInitialChannel(final String subscriptionQueue, final Object run) throws IOException {
         final Channel channel = connection.newChannel();
         try {
             subscribe(subscriptionQueue, run, channel);
@@ -166,7 +166,7 @@ public class UnmanagedConsumer<Message> {
             throw e;
         }
     }
-    private void subscribe(final String queueName, final Object run, final Channel consumeChannel) throws Exception {
+    private void subscribe(final String queueName, final Object run, final Channel consumeChannel) throws IOException {
         if (consumeChannel == null) {
             throw new IOException("No RabbitMQ channel available for queue " + queueName);
         }

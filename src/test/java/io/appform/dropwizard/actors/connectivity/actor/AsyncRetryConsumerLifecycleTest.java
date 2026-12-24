@@ -2,6 +2,7 @@ package io.appform.dropwizard.actors.connectivity.actor;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -329,13 +330,15 @@ class AsyncRetryConsumerLifecycleTest {
     void replacementLeavesAReusedChannelNumberRegisteredForRecovery() throws Exception {
         final Channel retired = connection.newChannel();
         final int number = retired.getChannelNumber();
-        retired.close();
+        connection.abortChannelIfOpen(retired);
+        assertFalse(retired.isOpen());
 
         try (Channel live = connection.replaceChannel(retired);
              Channel replacement = connection.replaceChannel(retired)) {
             assertEquals(number, live.getChannelNumber());
             assertNotEquals(number, replacement.getChannelNumber());
 
+            connection.abortChannelIfOpen(retired);
             connection.retireChannel(retired);
             closeConnectionsNamed(CONNECTION_NAME);
 

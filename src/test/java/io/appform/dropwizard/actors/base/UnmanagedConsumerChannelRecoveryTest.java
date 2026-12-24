@@ -204,7 +204,9 @@ class UnmanagedConsumerChannelRecoveryTest {
         verify(replacement, timeout(5_000))
                 .basicConsume(eq("q"), anyBoolean(), anyString(), any(Consumer.class));
         verify(connection, times(3)).newChannel();
-        verify(failed, never()).abort();
+        verify(connection).abortChannelIfOpen(failed);
+        verify(connection).replaceChannel(failed);
+        verify(connection, never()).retireChannel(failed);
     }
 
     @Test
