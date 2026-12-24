@@ -200,8 +200,8 @@ public class UnmanagedConsumer<Message> {
         }
         final Handler<Message> handler = new Handler<>(consumeChannel, mapper, clazz, prefetchCount, errorCheckFunction,
                 retryStrategy, exceptionHandler, handlerFunction, expiredMessageHandlingFunction, observer, queueName);
-        // Handler setup calls basicQos(). If the run ended while waiting for the broker, retire the channel here;
-        // the handler still isn't registered for stop() to clean up.
+        // Setting the prefetch count waits for the broker. If the run ends during that wait, retire the channel
+        // here because the shutdown code cannot see the unregistered handler yet.
         if (activeRun.get() != run) {
             connection.retireChannel(consumeChannel);
             return;
