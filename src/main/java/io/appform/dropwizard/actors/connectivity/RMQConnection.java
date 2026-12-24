@@ -27,6 +27,8 @@ import com.rabbitmq.client.BlockedListener;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
+import com.rabbitmq.client.Recoverable;
+import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.impl.StandardMetricsCollector;
 import io.appform.dropwizard.actors.TtlConfig;
 import io.appform.dropwizard.actors.actor.ActorConfig;
@@ -60,6 +62,7 @@ public class RMQConnection implements Managed {
     private final TtlConfig ttlConfig;
     private Connection connection;
     private Channel channel;
+    private volatile boolean recovering;
 
     @Getter
     private final RMQObserver rootObserver;
@@ -118,12 +121,25 @@ public class RMQConnection implements Managed {
         if (!Strings.isNullOrEmpty(config.getVirtualHost())) {
             factory.setVirtualHost(config.getVirtualHost());
         }
+        recovering = false;
         connection = factory.newConnection(executorService,
                 config.getBrokers().stream()
                         .map(broker -> new Address(broker.getHost(), broker.getPort()))
                         .toArray(Address[]::new),
                 name
         );
+        final Recoverable recoverableConnection = (Recoverable) connection;
+        recoverableConnection.addRecoveryListener(new RecoveryListener() {
+            @Override
+            public void handleRecoveryStarted(final Recoverable recoverable) {
+                recovering = true;
+            }
+
+            @Override
+            public void handleRecovery(final Recoverable recoverable) {
+                recovering = false;
+            }
+        });
         connection.addBlockedListener(new BlockedListener() {
             @Override
             public void handleBlocked(String reason) {
@@ -241,6 +257,22 @@ public class RMQConnection implements Managed {
 
     public Channel newChannel() throws IOException {
         return connection.createChannel();
+    }
+
+    /** Reuse a recovered channel, or supersede its recovery entry by reopening the same number. */
+    public Channel replaceChannel(final Channel previous) throws IOException {
+        if (recovering || !connection.isOpen()) {
+            throw new IOException("RabbitMQ connection is not ready for a replacement channel: " + name);
+        }
+        if (previous.isOpen()) {
+            return previous;
+        }
+        final Channel preferred = connection.createChannel(previous.getChannelNumber());
+        if (preferred != null) {
+            return preferred;
+        }
+        // The number may have been taken by another channel. Never close or unregister that channel.
+        return previous.isOpen() ? previous : newChannel();
     }
 
     private Map<String, Object> getActorTTLOpts(final TtlConfig ttlConfig) {

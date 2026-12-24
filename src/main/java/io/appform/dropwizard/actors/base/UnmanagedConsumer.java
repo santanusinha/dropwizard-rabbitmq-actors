@@ -2,6 +2,7 @@ package io.appform.dropwizard.actors.base;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import io.appform.dropwizard.actors.actor.ConsumerConfig;
@@ -20,6 +21,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -27,7 +29,8 @@ import java.util.function.Function;
 @Slf4j
 public class UnmanagedConsumer<Message> {
 
-    private static final long CHANNEL_REPLACEMENT_DELAY_SECONDS = 3;
+    private static final long INITIAL_REPLACEMENT_DELAY_MS = 3_000;
+    private static final long MAX_REPLACEMENT_DELAY_MS = 30_000;
 
     @Getter
     private final String queueName;
@@ -47,6 +50,7 @@ public class UnmanagedConsumer<Message> {
     private final RMQObserver observer;
     private final List<Handler<Message>> handlers = new CopyOnWriteArrayList<>();
     private final AtomicInteger consumerIndex = new AtomicInteger(1);
+    private final Object retryLifecycle = new Object();
     // A pending replacement belongs to one start/stop cycle and must not subscribe after a restart.
     private volatile Object activeRun;
 
@@ -82,17 +86,24 @@ public class UnmanagedConsumer<Message> {
     }
 
     public void start() throws Exception {
-        retryStrategy.start();
         final Object run = new Object();
         activeRun = run;
-        for (int i = 1; i <= concurrency; i++) {
-            String queueNameForConsumption;
-            if (isSharded) {
-                queueNameForConsumption = NamingUtils.getShardedQueueName(queueName, i % shardCount);
-            } else {
-                queueNameForConsumption = queueName;
+        try {
+            synchronized (retryLifecycle) {
+                if (activeRun != run) {
+                    return;
+                }
+                retryStrategy.start();
             }
-            createChannel(queueNameForConsumption, run);
+            for (int i = 1; i <= concurrency && activeRun == run; i++) {
+                final String queue = isSharded ? NamingUtils.getShardedQueueName(queueName, i % shardCount) : queueName;
+                subscribe(queue, run, connection.newChannel());
+            }
+        } catch (Exception e) {
+            if (activeRun == run) {
+                stop();
+            }
+            throw e;
         }
     }
 
@@ -117,10 +128,16 @@ public class UnmanagedConsumer<Message> {
             } catch (final Exception e) {
                 log.error(String.format("Error closing consumer channel [%s] for queue [%s]", handler.getTag(),
                         queueName), e);
+            } finally {
+                handlers.remove(handler);
             }
         });
         try {
-            retryStrategy.stop();
+            synchronized (retryLifecycle) {
+                if (activeRun == null) {
+                    retryStrategy.stop();
+                }
+            }
         } catch (Exception e) {
             log.error("Error stopping retry scheduler for queue {}", queueName, e);
         }
@@ -134,28 +151,53 @@ public class UnmanagedConsumer<Message> {
                 .orElse(StringUtils.EMPTY);
     }
 
-    private void replaceChannel(final String queueName, final Object run) {
-        try {
-            createChannel(queueName, run);
-        } catch (IOException | ShutdownSignalException e) {
-            if (activeRun == run) {
-                log.warn("Could not replace consumer channel for queue {}; retrying in {} seconds",
-                        queueName, CHANNEL_REPLACEMENT_DELAY_SECONDS, e);
-                CompletableFuture.runAsync(() -> replaceChannel(queueName, run),
-                        CompletableFuture.delayedExecutor(CHANNEL_REPLACEMENT_DELAY_SECONDS, TimeUnit.SECONDS));
-            }
-        } catch (Exception e) {
-            log.error("Error replacing consumer channel for queue {}", queueName, e);
-        }
-    }
-
-    private void createChannel(final String queueName, final Object run) throws Exception {
+    private void replaceChannel(final String queueName, final Object run, final Channel previous,
+                                final long delayLimitMs) {
         if (activeRun != run) {
             return;
         }
-        final Channel consumeChannel = connection.newChannel();
+        Channel channel = previous;
+        try {
+            final Channel replacement = connection.replaceChannel(previous);
+            if (replacement != null) {
+                channel = replacement;
+            }
+            subscribe(queueName, run, replacement);
+        } catch (Exception e) {
+            if (activeRun != run) {
+                return;
+            }
+            final ShutdownSignalException signal = shutdownSignal(e);
+            final boolean retryable = signal == null ? e instanceof IOException : signal.isHardError();
+            if (!retryable) {
+                log.error("Error replacing consumer channel for queue {}; stopping replacement attempts", queueName, e);
+                return;
+            }
+            final long delayMs = ThreadLocalRandom.current().nextLong(delayLimitMs / 2, delayLimitMs + 1);
+            final long nextLimitMs = Math.min(delayLimitMs * 2, MAX_REPLACEMENT_DELAY_MS);
+            final Channel retryChannel = channel;
+            log.warn("Could not replace consumer channel for queue {}; retrying in {} ms", queueName, delayMs, e);
+            CompletableFuture.runAsync(() -> replaceChannel(queueName, run, retryChannel, nextLimitMs),
+                    CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS));
+        }
+    }
+
+    private static ShutdownSignalException shutdownSignal(final Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof ShutdownSignalException signal) {
+                return signal;
+            }
+        }
+        return null;
+    }
+
+    private void subscribe(final String queueName, final Object run, final Channel consumeChannel) throws Exception {
         if (consumeChannel == null) {
             throw new IOException("No RabbitMQ channel available for queue " + queueName);
+        }
+        if (activeRun != run) {
+            abortQuietly(consumeChannel);
+            return;
         }
         final Handler<Message> handler;
         final String tag;
@@ -184,14 +226,17 @@ public class UnmanagedConsumer<Message> {
         }
         // Register after basicConsume succeeds: setup failures must not trigger an endless replacement loop.
         // RabbitMQ immediately notifies listeners added to an already closed channel.
-        consumeChannel.addShutdownListener(cause -> {
-            if (activeRun == run && !cause.isHardError() && handlers.remove(handler)) {
-                // Callback failures also look application-initiated. Forget only this subscription: the old channel
-                // number may already belong to another live channel, so closing the wrapper can unregister that channel.
-                forgetConsumer(consumeChannel, tag);
-                log.warn("Replacing a closed consumer channel for queue {}", queueName, cause);
-                // Channel operations must run outside the client's shutdown callback to avoid deadlock.
-                CompletableFuture.runAsync(() -> replaceChannel(queueName, run));
+        consumeChannel.addShutdownListener(new ShutdownListener() {
+            @Override
+            public void shutdownCompleted(final ShutdownSignalException cause) {
+                if (activeRun == run && !cause.isHardError() && handlers.remove(handler)) {
+                    // Closing this wrapper could unregister a different channel now using its number.
+                    forgetConsumer(consumeChannel, tag);
+                    consumeChannel.removeShutdownListener(this);
+                    log.warn("Replacing a closed consumer channel for queue {}", queueName, cause);
+                    CompletableFuture.runAsync(() -> replaceChannel(queueName, run, consumeChannel,
+                            INITIAL_REPLACEMENT_DELAY_MS));
+                }
             }
         });
         log.info("Started consumer for queue {} with tag {}", queueName, tag);

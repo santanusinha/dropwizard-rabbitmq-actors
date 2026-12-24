@@ -2,6 +2,8 @@ package io.appform.dropwizard.actors.connectivity.actor;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
 
@@ -221,9 +223,11 @@ class AsyncRetryConsumerLifecycleTest {
             return true;
         });
         try {
-            // A retry publish to a missing exchange fails without closing the consumer's connection.
+            final int baselineChannels = openChannels(CONNECTION_NAME);
+            // Make the retry publish unroutable without introducing a second broker-closed channel from the publisher.
+            final String delayQueue = TtlRequeueRetryScheduler.getQueuePrefix(exchange, "classic") + "_4000";
             try (Channel channel = admin.createChannel()) {
-                channel.exchangeDelete(TtlRequeueRetryScheduler.getQueuePrefix(exchange, "classic") + "_4000");
+                channel.queueUnbind(delayQueue, delayQueue, "");
             }
             if (disconnectDuringReplacement) {
                 final AtomicBoolean disconnect = new AtomicBoolean(true);
@@ -239,7 +243,7 @@ class AsyncRetryConsumerLifecycleTest {
                         }
                     }
                     return invocation.callRealMethod();
-                }).when(connection).newChannel();
+                }).when(connection).replaceChannel(any(Channel.class));
             }
             actor.publish(new TestMessage("m1"));
             await().atMost(20, TimeUnit.SECONDS)
@@ -250,8 +254,27 @@ class AsyncRetryConsumerLifecycleTest {
             closeConnectionsNamed(CONNECTION_NAME);
             await().pollDelay(4, TimeUnit.SECONDS).during(2, TimeUnit.SECONDS).atMost(15, TimeUnit.SECONDS)
                     .until(() -> attempts.get() == 2 && messages(queue) == 0 && consumers(queue) == 1);
+            assertEquals(baselineChannels, openChannels(CONNECTION_NAME), "recovery leaked an open channel");
         } finally {
             actor.stop();
+        }
+    }
+
+    @Test
+    void replacementLeavesAReusedChannelNumberRegisteredForRecovery() throws Exception {
+        final Channel retired = connection.newChannel();
+        final int number = retired.getChannelNumber();
+        retired.close();
+
+        try (Channel live = connection.replaceChannel(retired);
+             Channel replacement = connection.replaceChannel(retired)) {
+            assertEquals(number, live.getChannelNumber());
+            assertNotEquals(number, replacement.getChannelNumber());
+
+            closeConnectionsNamed(CONNECTION_NAME);
+
+            await().pollDelay(4, TimeUnit.SECONDS).atMost(15, TimeUnit.SECONDS)
+                    .until(() -> live.isOpen() && replacement.isOpen());
         }
     }
 
@@ -289,18 +312,37 @@ class AsyncRetryConsumerLifecycleTest {
     }
 
     private void closeConnectionsNamed(final String connectionName) throws Exception {
-        final String auth = "Basic " + Base64.getEncoder().encodeToString(
-                (broker.getAdminUsername() + ":" + broker.getAdminPassword()).getBytes(StandardCharsets.UTF_8));
         final HttpClient http = HttpClient.newHttpClient();
+        final String auth = brokerAuth();
+        final URI uri = connectionUri(http, auth, connectionName);
+        final HttpResponse<Void> response = http.send(HttpRequest.newBuilder(uri)
+                .header("Authorization", auth).DELETE().build(), HttpResponse.BodyHandlers.discarding());
+        assertEquals(204, response.statusCode(), "expected the broker to close the named connection");
+    }
+
+    private int openChannels(final String connectionName) throws Exception {
+        final HttpClient http = HttpClient.newHttpClient();
+        final String auth = brokerAuth();
+        final URI uri = URI.create(connectionUri(http, auth, connectionName) + "/channels");
+        final HttpResponse<String> response = http.send(HttpRequest.newBuilder(uri)
+                .header("Authorization", auth).GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, response.statusCode(), "expected the channel list for the named connection");
+        return mapper.readTree(response.body()).size();
+    }
+
+    private String brokerAuth() {
+        return "Basic " + Base64.getEncoder().encodeToString(
+                (broker.getAdminUsername() + ":" + broker.getAdminPassword()).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private URI connectionUri(final HttpClient http, final String auth, final String connectionName) {
         final String api = broker.getHttpUrl() + "/api";
         // The management API lists a new connection after a short delay.
         final List<String> names = await().atMost(10, TimeUnit.SECONDS).pollInterval(500, TimeUnit.MILLISECONDS)
                 .until(() -> connectionsNamed(http, api, auth, connectionName), found -> !found.isEmpty());
         assertEquals(1, names.size(), "expected exactly one connection named " + connectionName);
         final String encoded = URLEncoder.encode(names.get(0), StandardCharsets.UTF_8).replace("+", "%20");
-        final HttpResponse<Void> response = http.send(HttpRequest.newBuilder(URI.create(api + "/connections/" + encoded))
-                .header("Authorization", auth).DELETE().build(), HttpResponse.BodyHandlers.discarding());
-        assertEquals(204, response.statusCode(), "expected the broker to close the named connection");
+        return URI.create(api + "/connections/" + encoded);
     }
 
     private List<String> connectionsNamed(final HttpClient http,

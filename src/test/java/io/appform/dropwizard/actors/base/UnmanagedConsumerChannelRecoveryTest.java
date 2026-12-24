@@ -9,6 +9,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -22,11 +23,12 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.AMQImpl;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import io.appform.dropwizard.actors.connectivity.RMQConnection;
 import io.appform.dropwizard.actors.exceptionhandler.handlers.MessageSidelineHandler;
 import io.appform.dropwizard.actors.observers.TerminalRMQObserver;
-import io.appform.dropwizard.actors.retry.impl.NoRetryStrategy;
+import io.appform.dropwizard.actors.retry.RetryStrategy;
 import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -43,14 +45,17 @@ class UnmanagedConsumerChannelRecoveryTest {
     private static final int RECREATION_WAIT_MS = 500;
 
     private RMQConnection connection;
+    private RetryStrategy retryStrategy;
     private final List<Channel> channels = new CopyOnWriteArrayList<>();
     private final List<ShutdownListener> listeners = new CopyOnWriteArrayList<>();
 
     @BeforeEach
     void setUp() throws Exception {
         connection = mock(RMQConnection.class);
+        retryStrategy = mock(RetryStrategy.class);
         when(connection.getRootObserver()).thenReturn(new TerminalRMQObserver());
         when(connection.newChannel()).thenAnswer(invocation -> newChannel());
+        when(connection.replaceChannel(any())).thenAnswer(invocation -> connection.newChannel());
     }
 
     private Channel newChannel() throws Exception {
@@ -84,9 +89,33 @@ class UnmanagedConsumerChannelRecoveryTest {
 
     private UnmanagedConsumer<String> consumer(final int concurrency) {
         return new UnmanagedConsumer<>("q", 1, concurrency, false, 0, null,
-                connection, new ObjectMapper(), new NoRetryStrategy(),
+                connection, new ObjectMapper(), retryStrategy,
                 new MessageSidelineHandler(null), String.class, (message, metadata) -> true,
                 (message, metadata) -> true, t -> false);
+    }
+
+    @Test
+    void stopDuringRetryInitializationPreventsSubscription() throws Exception {
+        final UnmanagedConsumer<String> consumer = consumer(1);
+        doAnswer(invocation -> {
+            consumer.stop();
+            return null;
+        }).when(retryStrategy).start();
+
+        consumer.start();
+
+        verify(retryStrategy).stop();
+        verify(connection, never()).newChannel();
+    }
+
+    @Test
+    void failedRetryInitializationCleansUpWithoutSubscribing() throws Exception {
+        doThrow(new IOException("retry topology failed")).when(retryStrategy).start();
+
+        assertThrows(IOException.class, () -> consumer(1).start());
+
+        verify(retryStrategy).stop();
+        verify(connection, never()).newChannel();
     }
 
     @Test
@@ -175,6 +204,23 @@ class UnmanagedConsumerChannelRecoveryTest {
                 .basicConsume(eq("q"), anyBoolean(), anyString(), any(Consumer.class));
         verify(connection, times(3)).newChannel();
         verify(failed, never()).abort();
+    }
+
+    @Test
+    void brokerRejectionDoesNotKeepRetryingTheSubscription() throws Exception {
+        startedConsumer(1);
+        final Channel failed = mock(Channel.class);
+        final ShutdownSignalException denied = new ShutdownSignalException(false, false,
+                new AMQImpl.Channel.Close(403, "ACCESS_REFUSED", 60, 20), failed);
+        doThrow(new IOException(denied)).when(failed)
+                .basicConsume(anyString(), anyBoolean(), anyString(), any(Consumer.class));
+        doReturn(failed).when(connection).replaceChannel(channels.get(0));
+
+        fire(listeners.get(0), true, false);
+
+        verify(failed, timeout(RECREATION_WAIT_MS))
+                .basicConsume(eq("q"), anyBoolean(), anyString(), any(Consumer.class));
+        verify(connection, after(3_200).times(1)).replaceChannel(any());
     }
 
     @Test
