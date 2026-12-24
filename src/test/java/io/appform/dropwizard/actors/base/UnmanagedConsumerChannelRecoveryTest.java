@@ -1,12 +1,14 @@
 package io.appform.dropwizard.actors.base;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
@@ -23,6 +25,7 @@ import io.appform.dropwizard.actors.connectivity.RMQConnection;
 import io.appform.dropwizard.actors.exceptionhandler.handlers.MessageSidelineHandler;
 import io.appform.dropwizard.actors.observers.TerminalRMQObserver;
 import io.appform.dropwizard.actors.retry.impl.NoRetryStrategy;
+import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
@@ -30,8 +33,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * A consumer channel closed by the broker alone is re-created; one closed by {@link UnmanagedConsumer#stop()}, by the
- * application or by a connection failure (left to automatic recovery) is not.
+ * Channel-level shutdowns are replaced while running. An explicit stop and connection-level shutdowns are not.
  */
 class UnmanagedConsumerChannelRecoveryTest {
 
@@ -72,12 +74,16 @@ class UnmanagedConsumerChannelRecoveryTest {
     }
 
     private UnmanagedConsumer<String> startedConsumer(final int concurrency) throws Exception {
-        final UnmanagedConsumer<String> consumer = new UnmanagedConsumer<>("q", 1, concurrency, false, 0, null,
+        final UnmanagedConsumer<String> consumer = consumer(concurrency);
+        consumer.start();
+        return consumer;
+    }
+
+    private UnmanagedConsumer<String> consumer(final int concurrency) {
+        return new UnmanagedConsumer<>("q", 1, concurrency, false, 0, null,
                 connection, new ObjectMapper(), new NoRetryStrategy(),
                 new MessageSidelineHandler(null), String.class, (message, metadata) -> true,
                 (message, metadata) -> true, t -> false);
-        consumer.start();
-        return consumer;
     }
 
     @Test
@@ -119,12 +125,32 @@ class UnmanagedConsumerChannelRecoveryTest {
     }
 
     @Test
-    void channelClosedByApplicationIsNotRecreated() throws Exception {
+    void applicationInitiatedChannelShutdownIsRecreatedOnlyOnce() throws Exception {
         startedConsumer(1);
 
-        fire(listeners.get(0), true, false);
+        final ShutdownListener listener = listeners.get(0);
+        fire(listener, true, false);
+        fire(listener, true, false);
 
-        verify(connection, after(RECREATION_WAIT_MS).times(1)).newChannel();
+        verify(connection, timeout(RECREATION_WAIT_MS).times(2)).newChannel();
+        verify(channels.get(0)).abort();
+        verify(channels.get(1), timeout(RECREATION_WAIT_MS))
+                .basicConsume(eq("q"), anyBoolean(), anyString(), any(Consumer.class));
+        verify(connection, after(RECREATION_WAIT_MS).times(2)).newChannel();
+    }
+
+    @Test
+    void failedSubscriptionDiscardsTheChannelWithoutSchedulingAnotherAttempt() throws Exception {
+        final Channel channel = mock(Channel.class);
+        when(connection.newChannel()).thenReturn(channel);
+        doThrow(new IOException("subscription failed")).when(channel)
+                .basicConsume(anyString(), anyBoolean(), anyString(), any(Consumer.class));
+
+        assertThrows(IOException.class, () -> consumer(1).start());
+
+        verify(channel).abort();
+        verify(channel, never()).addShutdownListener(any());
+        verify(connection, times(1)).newChannel();
     }
 
     @Test
@@ -135,6 +161,21 @@ class UnmanagedConsumerChannelRecoveryTest {
         fire(listeners.get(0), false, false);
 
         verify(connection, after(RECREATION_WAIT_MS).times(1)).newChannel();
+    }
+
+    @Test
+    void stopDuringChannelCreationPreventsSubscription() throws Exception {
+        final UnmanagedConsumer<String> consumer = startedConsumer(1);
+        final Channel late = mock(Channel.class);
+        when(connection.newChannel()).thenAnswer(invocation -> {
+            consumer.stop();
+            return late;
+        });
+
+        fire(listeners.get(0), true, false);
+
+        verify(late, timeout(RECREATION_WAIT_MS)).abort();
+        verify(late, never()).basicConsume(anyString(), anyBoolean(), anyString(), any(Consumer.class));
     }
 
     @Test

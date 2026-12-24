@@ -20,6 +20,7 @@ import io.appform.dropwizard.actors.connectivity.strategy.DefaultConnectionStrat
 import io.appform.dropwizard.actors.exceptionhandler.ExceptionHandlingFactory;
 import io.appform.dropwizard.actors.junit.extension.RabbitMQExtension;
 import io.appform.dropwizard.actors.observers.TerminalRMQObserver;
+import io.appform.dropwizard.actors.retry.async.TtlRequeueRetryScheduler;
 import io.appform.dropwizard.actors.retry.RetryStrategyFactory;
 import io.appform.dropwizard.actors.retry.WaitMode;
 import io.appform.dropwizard.actors.retry.config.CountLimitedFixedWaitRetryConfig;
@@ -52,6 +53,7 @@ import org.testcontainers.containers.RabbitMQContainer;
  * <ul>
  *   <li>stopping a consumer while a retry waits in its delay queue neither re-subscribes nor loses the message, and a
  *       restarted consumer processes it exactly once;</li>
+ *   <li>a failed retry handoff requeues the original delivery and restores the consumer;</li>
  *   <li>a connection failure is left to automatic recovery: exactly the configured consumers come back (no extra
  *       re-created channel), and the pending retry is delivered once.</li>
  * </ul>
@@ -118,7 +120,8 @@ class AsyncRetryConsumerLifecycleTest {
     }
 
     private UnmanagedBaseActor<TestMessage> startActor(final String name,
-                                                       final int concurrency,
+                                                        final String exchange,
+                                                        final int concurrency,
                                                        final long retryWaitMs,
                                                        final MessageHandlingFunction<TestMessage, Boolean> handler)
             throws Exception {
@@ -127,7 +130,7 @@ class AsyncRetryConsumerLifecycleTest {
         retry.setMaxAttempts(3);
         retry.setWaitTime(Duration.milliseconds(retryWaitMs));
         final ActorConfig config = ActorConfig.builder()
-                .exchange(EXCHANGE)
+                .exchange(exchange)
                 .prefix(PREFIX)
                 .concurrency(concurrency)
                 .prefetchCount(1)
@@ -160,7 +163,7 @@ class AsyncRetryConsumerLifecycleTest {
         final String name = "lc-stop-actor";
         final String queue = NamingUtils.queueName(PREFIX, name);
         final AtomicInteger attempts = new AtomicInteger();
-        final UnmanagedBaseActor<TestMessage> first = startActor(name, 1, 3_000, (message, metadata) -> {
+        final UnmanagedBaseActor<TestMessage> first = startActor(name, EXCHANGE, 1, 3_000, (message, metadata) -> {
             attempts.incrementAndGet();
             throw new IllegalStateException("fail; retry later");
         });
@@ -177,7 +180,7 @@ class AsyncRetryConsumerLifecycleTest {
                 .until(() -> consumers(queue) == 0 && attempts.get() == 1);
 
         final AtomicInteger restartAttempts = new AtomicInteger();
-        final UnmanagedBaseActor<TestMessage> restarted = startActor(name, 1, 3_000, (message, metadata) -> {
+        final UnmanagedBaseActor<TestMessage> restarted = startActor(name, EXCHANGE, 1, 3_000, (message, metadata) -> {
             restartAttempts.incrementAndGet();
             return true;
         });
@@ -192,11 +195,45 @@ class AsyncRetryConsumerLifecycleTest {
     }
 
     @Test
+    void failedRetryHandoffRequeuesTheDeliveryAndRestoresTheConsumer() throws Exception {
+        final String exchange = EXCHANGE + "-failed-handoff";
+        final String name = "lc-failed-handoff-actor";
+        final String queue = NamingUtils.queueName(PREFIX, name);
+        final AtomicInteger attempts = new AtomicInteger();
+        final AtomicInteger redeliveries = new AtomicInteger();
+        final UnmanagedBaseActor<TestMessage> actor = startActor(name, exchange, 1, 4_000, (message, metadata) -> {
+            if (attempts.incrementAndGet() == 1) {
+                throw new IllegalStateException("schedule a retry");
+            }
+            if (metadata.isRedelivered()) {
+                redeliveries.incrementAndGet();
+            }
+            return true;
+        });
+        try {
+            // A retry publish to a missing exchange fails without closing the consumer's connection.
+            try (Channel channel = admin.createChannel()) {
+                channel.exchangeDelete(TtlRequeueRetryScheduler.getQueuePrefix(exchange, "classic") + "_4000");
+            }
+            actor.publish(new TestMessage("m1"));
+            await().atMost(10, TimeUnit.SECONDS)
+                    .until(() -> redeliveries.get() == 1 && consumers(queue) == 1);
+
+            // The old consumer must not be resurrected during subsequent automatic connection recovery.
+            closeConnectionsNamed(CONNECTION_NAME);
+            await().pollDelay(4, TimeUnit.SECONDS).during(2, TimeUnit.SECONDS).atMost(15, TimeUnit.SECONDS)
+                    .until(() -> attempts.get() == 2 && messages(queue) == 0 && consumers(queue) == 1);
+        } finally {
+            actor.stop();
+        }
+    }
+
+    @Test
     void connectionFailureIsLeftToRecoveryAndThePendingRetryIsDeliveredOnce() throws Exception {
         final String name = "lc-recovery-actor";
         final String queue = NamingUtils.queueName(PREFIX, name);
         final AtomicInteger attempts = new AtomicInteger();
-        final UnmanagedBaseActor<TestMessage> actor = startActor(name, 2, 4_000, (message, metadata) -> {
+        final UnmanagedBaseActor<TestMessage> actor = startActor(name, EXCHANGE, 2, 4_000, (message, metadata) -> {
             if (attempts.incrementAndGet() == 1) {
                 throw new IllegalStateException("fail; retry later");
             }
@@ -234,8 +271,9 @@ class AsyncRetryConsumerLifecycleTest {
                 .until(() -> connectionsNamed(http, api, auth, connectionName), found -> !found.isEmpty());
         assertEquals(1, names.size(), "expected exactly one connection named " + connectionName);
         final String encoded = URLEncoder.encode(names.get(0), StandardCharsets.UTF_8).replace("+", "%20");
-        http.send(HttpRequest.newBuilder(URI.create(api + "/connections/" + encoded))
+        final HttpResponse<Void> response = http.send(HttpRequest.newBuilder(URI.create(api + "/connections/" + encoded))
                 .header("Authorization", auth).DELETE().build(), HttpResponse.BodyHandlers.discarding());
+        assertEquals(204, response.statusCode(), "expected the broker to close the named connection");
     }
 
     private List<String> connectionsNamed(final HttpClient http,
