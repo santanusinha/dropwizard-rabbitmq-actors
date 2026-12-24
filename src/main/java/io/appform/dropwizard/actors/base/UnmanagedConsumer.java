@@ -103,15 +103,7 @@ public class UnmanagedConsumer<Message> {
             }
             for (int i = 1; i <= concurrency && activeRun == run; i++) {
                 final String queue = isSharded ? NamingUtils.getShardedQueueName(queueName, i % shardCount) : queueName;
-                final Channel channel = connection.newChannel();
-                try {
-                    subscribe(queue, run, channel);
-                } catch (Exception e) {
-                    if (channel != null) {
-                        connection.retireChannel(channel);
-                    }
-                    throw e;
-                }
+                subscribeInitialChannel(queue, run);
             }
         } catch (Exception e) {
             if (activeRun == run) {
@@ -194,7 +186,7 @@ public class UnmanagedConsumer<Message> {
             return;
         }
         final Object run = pending.run();
-        final String queueName = pending.queue();
+        final String subscriptionQueue = pending.queue();
         if (activeRun != run) {
             connection.retireChannel(pending.channel());
             return;
@@ -202,7 +194,7 @@ public class UnmanagedConsumer<Message> {
         Channel replacement = null;
         try {
             replacement = connection.replaceChannel(pending.channel());
-            subscribe(queueName, run, replacement);
+            subscribe(subscriptionQueue, run, replacement);
         } catch (Exception e) {
             final Channel channel = replacement == null ? pending.channel() : replacement;
             if (activeRun != run) {
@@ -213,7 +205,8 @@ public class UnmanagedConsumer<Message> {
             final boolean retryable = signal == null ? e instanceof IOException : signal.isHardError();
             if (!retryable) {
                 connection.retireChannel(channel);
-                log.error("Error replacing consumer channel for queue {}; stopping replacement attempts", queueName, e);
+                log.error("Error replacing consumer channel for queue {}; stopping replacement attempts",
+                        subscriptionQueue, e);
                 return;
             }
             if (replacement != null) {
@@ -223,8 +216,8 @@ public class UnmanagedConsumer<Message> {
             }
             final long delayMs = ThreadLocalRandom.current().nextLong(delayLimitMs / 2, delayLimitMs + 1);
             final long nextLimitMs = Math.min(delayLimitMs * 2, MAX_REPLACEMENT_DELAY_MS);
-            log.warn("Could not replace consumer channel for queue {}; retrying in {} ms", queueName, delayMs, e);
-            scheduleReplacement(new PendingReplacement(queueName, run, channel), delayMs, nextLimitMs);
+            log.warn("Could not replace consumer channel for queue {}; retrying in {} ms", subscriptionQueue, delayMs, e);
+            scheduleReplacement(new PendingReplacement(subscriptionQueue, run, channel), delayMs, nextLimitMs);
         }
     }
 
@@ -235,6 +228,18 @@ public class UnmanagedConsumer<Message> {
             }
         }
         return null;
+    }
+
+    private void subscribeInitialChannel(final String subscriptionQueue, final Object run) throws Exception {
+        final Channel channel = connection.newChannel();
+        try {
+            subscribe(subscriptionQueue, run, channel);
+        } catch (Exception e) {
+            if (channel != null) {
+                connection.retireChannel(channel);
+            }
+            throw e;
+        }
     }
 
     private void subscribe(final String queueName, final Object run, final Channel consumeChannel) throws Exception {
