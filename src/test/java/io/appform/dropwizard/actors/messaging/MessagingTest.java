@@ -51,6 +51,7 @@ class MessagingTest {
         connection = mock(RMQConnection.class);
         when(connection.getRootObserver()).thenReturn(new TerminalRMQObserver());
         when(connection.newChannel()).thenReturn(channel);
+        when(connection.closeChannelIfOpen(channel)).thenReturn(true);
         registry = mock(ConnectionRegistry.class);
         when(registry.createOrGet(anyString())).thenReturn(connection);
         declarer = mock(TopologyDeclarer.class);
@@ -167,14 +168,15 @@ class MessagingTest {
         messaging.stopConsumers();
 
         verify(channel, times(2)).basicCancel(any());
-        // Publisher channels are still open: only the consumer channels were closed.
-        verify(channel, times(2)).close();
+        // Consumer closes are delegated to the connection; publisher channels stay open.
+        verify(connection, times(2)).closeChannelIfOpen(channel);
+        verify(channel, never()).close();
         final IllegalStateException e = assertThrows(IllegalStateException.class, messaging::startConsumers);
         assertTrue(e.getMessage().contains("can't be restarted"), e.getMessage());
 
         messaging.stop();
         verify(channel, times(2)).basicCancel(any());
-        verify(channel, times(4)).close();
+        verify(channel, times(2)).close();
     }
 
     @Test
@@ -216,7 +218,8 @@ class MessagingTest {
 
         // The first queue's consumer channel is cancelled and closed; publishers stay up until stop().
         verify(channel).basicCancel("tag");
-        verify(channel, times(1)).close();
+        verify(connection).closeChannelIfOpen(channel);
+        verify(channel, never()).close();
         verify(declarer, never()).close();
         assertThrows(IllegalStateException.class, messaging::startConsumers);
 
@@ -253,4 +256,3 @@ class MessagingTest {
         assertTrue(e.getMessage().contains("retryConfig.waitMode ASYNC is not supported"), e.getMessage());
     }
 }
-

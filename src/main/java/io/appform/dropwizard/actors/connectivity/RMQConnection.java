@@ -27,6 +27,8 @@ import com.rabbitmq.client.BlockedListener;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
+import com.rabbitmq.client.Recoverable;
+import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.impl.StandardMetricsCollector;
 import io.appform.dropwizard.actors.TtlConfig;
 import io.appform.dropwizard.actors.actor.ActorConfig;
@@ -43,7 +45,9 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeoutException;
 import javax.net.ssl.SSLContext;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
@@ -58,8 +62,10 @@ public class RMQConnection implements Managed {
     private final ExecutorService executorService;
     private final Environment environment;
     private final TtlConfig ttlConfig;
+    private final Object channelLifecycle = new Object();
     private Connection connection;
     private Channel channel;
+    private volatile boolean recovering;
 
     @Getter
     private final RMQObserver rootObserver;
@@ -118,12 +124,25 @@ public class RMQConnection implements Managed {
         if (!Strings.isNullOrEmpty(config.getVirtualHost())) {
             factory.setVirtualHost(config.getVirtualHost());
         }
+        recovering = false;
         connection = factory.newConnection(executorService,
                 config.getBrokers().stream()
                         .map(broker -> new Address(broker.getHost(), broker.getPort()))
                         .toArray(Address[]::new),
                 name
         );
+        final Recoverable recoverableConnection = (Recoverable) connection;
+        recoverableConnection.addRecoveryListener(new RecoveryListener() {
+            @Override
+            public void handleRecoveryStarted(final Recoverable recoverable) {
+                recovering = true;
+            }
+
+            @Override
+            public void handleRecovery(final Recoverable recoverable) {
+                recovering = false;
+            }
+        });
         connection.addBlockedListener(new BlockedListener() {
             @Override
             public void handleBlocked(String reason) {
@@ -135,7 +154,7 @@ public class RMQConnection implements Managed {
                 log.warn(String.format("RMQ Connection [%s] is unblocked now", name));
             }
         });
-        channel = connection.createChannel();
+        channel = newChannel();
         environment.healthChecks().register(String.format("rmqconnection-%s-%s", connection, UUID.randomUUID()), healthcheck());
         log.info(String.format("Started RMQ connection [%s] ", name));
     }
@@ -240,7 +259,84 @@ public class RMQConnection implements Managed {
     }
 
     public Channel newChannel() throws IOException {
-        return connection.createChannel();
+        synchronized (channelLifecycle) {
+            return connection.createChannel();
+        }
+    }
+
+    /** Close a live channel without allowing allocation to reuse its number before client cleanup completes. */
+    public boolean closeChannelIfOpen(final Channel channel) throws IOException, TimeoutException {
+        synchronized (channelLifecycle) {
+            if (!channel.isOpen()) {
+                return false;
+            }
+            channel.close();
+            return true;
+        }
+    }
+
+    /** Reuse a recovered channel, or supersede its recovery entry by reopening the same number. */
+    public Channel replaceChannel(final Channel previous) throws IOException {
+        synchronized (channelLifecycle) {
+            // An open connection does not mean its queues and bindings have finished recovering.
+            if (recovering || !connection.isOpen()) {
+                throw new IOException("RabbitMQ connection is not ready for a replacement channel: " + name);
+            }
+            if (previous.isOpen()) {
+                return previous;
+            }
+            final Channel preferred = connection.createChannel(previous.getChannelNumber());
+            if (preferred != null) {
+                return preferred;
+            }
+            // The number may have been taken by another channel. Never close or unregister that channel.
+            return previous.isOpen() ? previous : connection.createChannel();
+        }
+    }
+
+    /** Abort a failed channel if open, leaving a closed wrapper eligible for reuse after recovery. */
+    public void abortChannelIfOpen(final Channel channel) {
+        retireIfOpen(channel, null);
+    }
+
+    /** Dispose of an unused channel if it is open now or if the client restores it later. */
+    public void retireChannel(final Channel unused) {
+        if (unused instanceof Recoverable recoverable) {
+            final RecoveryListener cleanup = new RecoveryListener() {
+                @Override
+                public void handleRecoveryStarted(final Recoverable channel) {
+                    // The client has not finished restoring the channel yet.
+                }
+
+                @Override
+                public void handleRecovery(final Recoverable channel) {
+                    retireIfOpen(unused, this);
+                }
+            };
+            recoverable.addRecoveryListener(cleanup);
+            // Recovery may have completed before registration. Check outside the shutdown callback as well.
+            CompletableFuture.runAsync(() -> retireIfOpen(unused, cleanup));
+        } else {
+            CompletableFuture.runAsync(() -> retireIfOpen(unused, null));
+        }
+    }
+
+    private void retireIfOpen(final Channel unused, final RecoveryListener cleanup) {
+        synchronized (channelLifecycle) {
+            // Closing a closed wrapper unregisters by number alone. Keep new allocations out until abort finishes.
+            if (!unused.isOpen()) {
+                return;
+            }
+            try {
+                unused.abort();
+            } catch (Exception e) {
+                log.warn("Could not retire RabbitMQ channel {} on {}", unused.getChannelNumber(), name, e);
+            } finally {
+                if (!unused.isOpen() && cleanup != null) {
+                    ((Recoverable) unused).removeRecoveryListener(cleanup);
+                }
+            }
+        }
     }
 
     private Map<String, Object> getActorTTLOpts(final TtlConfig ttlConfig) {

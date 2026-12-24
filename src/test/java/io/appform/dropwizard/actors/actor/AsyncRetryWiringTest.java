@@ -87,6 +87,7 @@ class AsyncRetryWiringTest {
         when(connection.channel()).thenReturn(topologyChannel);
         when(connection.getRootObserver()).thenReturn(new TerminalRMQObserver());
         when(connection.newChannel()).thenAnswer(invocation -> newChannelMock());
+        lenient().when(connection.closeChannelIfOpen(any(Channel.class))).thenReturn(true);
         // rmqOpts computes real queue arguments through the actual queue type visitor
         lenient().when(connection.rmqOpts(any(ActorConfig.class))).thenAnswer(invocation -> {
             var config = invocation.<ActorConfig>getArgument(0);
@@ -397,7 +398,7 @@ class AsyncRetryWiringTest {
 
             verify(main.channel(), never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
             verify(main.channel()).basicCancel(main.tag());
-            verify(main.channel()).close();
+            verify(connection).closeChannelIfOpen(main.channel());
             verify(publisher, times(2)).basicPublish(anyString(), anyString(), anyBoolean(), any(), any());
         } finally {
             actor.stop();
@@ -419,9 +420,9 @@ class AsyncRetryWiringTest {
         actor.stop();
 
         verify(main.channel()).basicCancel(main.tag());
-        verify(main.channel()).close();
+        verify(connection).closeChannelIfOpen(main.channel());
         verify(sideline.channel()).basicCancel(sideline.tag());
-        verify(sideline.channel()).close();
+        verify(connection).closeChannelIfOpen(sideline.channel());
         verify(publisherChannel).close();
         verify(schedulerChannel).close();
 
