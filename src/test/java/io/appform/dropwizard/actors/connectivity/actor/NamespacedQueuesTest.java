@@ -1,5 +1,6 @@
 package io.appform.dropwizard.actors.connectivity.actor;
 
+import static org.awaitility.Awaitility.await;
 
 import com.codahale.metrics.MetricRegistry;
 import com.codahale.metrics.health.HealthCheckRegistry;
@@ -735,18 +736,11 @@ public class NamespacedQueuesTest {
                 .build();
         actor.publish(message);
 
-        // Ensure the original handle is called once
-        ASSERTION_RETRYER.call(() -> {
-            if (actor.getHandleCalledCount() != 1) {
-                throw new IllegalStateException("Expected 1 handle call, got " + actor.getHandleCalledCount());
-            }
-            return null;
-        });
-
-        Assertions.assertEquals(1, actor.getHandleCalledCount());
         final var  sidelineQueue = NAMESPACE_VALUE + ".test.ALWAYS_FAIL_ACTOR_SIDELINE";
-
-        assertCountOfMessagesInQueue(sidelineQueue, 1, mappedManagementPort, objectMapper);
+        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            Assertions.assertEquals(1, actor.getHandleCalledCount());
+            Assertions.assertEquals(1, connection.channel().queueDeclarePassive(sidelineQueue).getMessageCount());
+        });
 
         //Move Message to sideline processing queue
         final var  sidelineProcessingQueue = NAMESPACE_VALUE + ".test.ALWAYS_FAIL_ACTOR_SIDELINE_PROCESSOR";
@@ -768,21 +762,12 @@ public class NamespacedQueuesTest {
         final var  shovelMessageResponse = sendPutRequest(shovelEndpoint, shovelBodyString, mappedManagementPort);
         Assertions.assertNotNull(shovelMessageResponse);
 
-        // Retry until exactly 3 sideline processor attempts have occurred
-        ASSERTION_RETRYER.call(() -> {
-            if (actor.getHandleSidelineProcessorCalledCount() != 1) {
-                throw new IllegalStateException("Waiting for 1 sideline processor calls");
-            }
-            return null;
+        // The processor's call count advances before RabbitMQ has routed the rejected delivery back.
+        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            Assertions.assertEquals(1, actor.getHandleSidelineProcessorCalledCount());
+            Assertions.assertEquals(1, connection.channel().queueDeclarePassive(sidelineQueue).getMessageCount());
+            Assertions.assertEquals(0, connection.channel().queueDeclarePassive(sidelineProcessingQueue).getMessageCount());
         });
-        Assertions.assertEquals(1,actor.getHandleSidelineProcessorCalledCount());
-
-        // Check the number of messages in sideline queue
-        assertCountOfMessagesInQueue(sidelineQueue, 1, mappedManagementPort, objectMapper);
-
-
-        // Check the number of messages in sideline processing queue
-        assertCountOfMessagesInQueue(sidelineProcessingQueue, 0, mappedManagementPort, objectMapper);
     }
 
 
